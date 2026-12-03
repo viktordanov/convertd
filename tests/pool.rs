@@ -64,8 +64,10 @@ fn start(spec: PoolSpec) -> Pool {
     Pool::start(spec, Spawner::new(ReaperMode::Owned).unwrap())
 }
 
+/// Starts the pool and waits for its boot workers: the minimum, at least
+/// one.
 async fn ready(spec: PoolSpec) -> Pool {
-    let size = spec.size as usize;
+    let size = usize::from(spec.min_size.max(1));
     let pool = start(spec);
     assert!(
         pool.wait_idle(size, Duration::from_secs(20)).await,
@@ -1623,6 +1625,83 @@ async fn a_cpu_burn_reports_its_cpu_time() {
         assert!(idle < Duration::from_millis(50), "sleep cpu {idle:?}");
         drop(lease);
         finish(pool, "burn").await;
+    })
+    .await;
+}
+
+/// A pool spec whose minimum is below its maximum, with its own name.
+fn scaled(name: &'static str, min: u16, max: u16) -> PoolSpec {
+    let mut spec = spec(name, max);
+    spec.name = name;
+    spec.min_size = min;
+    spec
+}
+
+/// Samples `pool` every 2 ms into the highest `starting` and live counts
+/// it sees, until the returned flag is set.
+fn sample_most(
+    pool: &Pool,
+) -> (
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let starting = Arc::new(AtomicUsize::new(0));
+    let live = Arc::new(AtomicUsize::new(0));
+    let task = {
+        let (pool, stop, starting, live) = (
+            pool.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&starting),
+            Arc::clone(&live),
+        );
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let s = pool.status();
+                starting.fetch_max(s.starting, Ordering::Relaxed);
+                live.fetch_max(s.idle + s.busy, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    (stop, starting, live, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_starts_at_its_minimum() {
+    within(TEST, "a_pool_starts_at_its_minimum", async {
+        let spec = scaled("scale-min", 1, 3);
+        let pool = start(spec);
+        let (stop, starting, live, sampler) = sample_most(&pool);
+        assert!(pool.wait_idle(1, Duration::from_secs(20)).await);
+        // Long enough for a second or third start to show.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.store(true, Ordering::Relaxed);
+        sampler.await.unwrap();
+        let status = pool.status();
+        assert_eq!(status.target, 1, "{status:?}");
+        assert_eq!(starting.load(Ordering::Relaxed), 1);
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        finish(pool, "scale-min").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_with_min_zero_boots_one_worker() {
+    within(TEST, "a_pool_with_min_zero_boots_one_worker", async {
+        let pool = ready(scaled("scale-boot", 0, 2)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let status = pool.status();
+        assert!(status.ready_once, "{status:?}");
+        assert_eq!(
+            (status.target, status.idle, status.starting),
+            (1, 1, 0),
+            "{status:?}"
+        );
+        finish(pool, "scale-boot").await;
     })
     .await;
 }

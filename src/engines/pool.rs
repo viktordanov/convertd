@@ -589,6 +589,9 @@ struct PoolInner {
     handles: Handles,
     /// Highest slot number ever used, for clean-up.
     max_slot: AtomicU32,
+    /// The workers the pool keeps now, between `min_size` and `size`.
+    /// Only the manager writes it.
+    target: AtomicUsize,
 }
 
 /// A pool of workers of one role. Cheap to clone.
@@ -614,13 +617,34 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+impl PoolSpec {
+    /// Whether the pool grows and shrinks: its minimum is below its maximum.
+    pub fn scales(&self) -> bool {
+        self.min_size < self.size
+    }
+
+    /// The target at start: the minimum, but at least one worker, whose
+    /// `Ready` proves that the engine starts.
+    fn boot_target(&self) -> usize {
+        usize::from(self.min_size.clamp(1, self.size.max(1)))
+    }
+}
+
 impl Pool {
     /// Starts the pool: removes this pool's stale slot directories, then
-    /// spawns every slot in the background. Returns at once. Must run
-    /// inside a tokio runtime.
+    /// spawns the boot workers in the background (the minimum, at least
+    /// one). Returns at once. Must run inside a tokio runtime.
     pub fn start(spec: PoolSpec, spawner: Spawner) -> Pool {
         remove_stale_slots(&spec);
         let (events, rx) = mpsc::unbounded_channel();
+        let target = spec.boot_target();
+        for (bound, value) in [
+            ("min", usize::from(spec.min_size)),
+            ("max", usize::from(spec.size)),
+            ("target", target),
+        ] {
+            pool_size_gauge(spec.name, bound).set(value as f64);
+        }
         let inner = Arc::new(PoolInner {
             spec: Arc::new(spec),
             idle: Mutex::new(Idle::default()),
@@ -637,6 +661,7 @@ impl Pool {
             events,
             handles: Arc::default(),
             max_slot: AtomicU32::new(0),
+            target: AtomicUsize::new(target),
         });
         let manager = Manager {
             pool: Arc::downgrade(&inner),
@@ -647,6 +672,7 @@ impl Pool {
             next_generation: 1,
             failures: 0,
             backoff_until: None,
+            target,
         };
         tokio::spawn(manager.run(rx));
         Pool { inner, spawner }
@@ -813,7 +839,7 @@ impl Pool {
             (idle.leasable(), idle.busy)
         };
         PoolStatus {
-            target: inner.spec.size,
+            target: u16::try_from(inner.target.load(Ordering::Acquire)).unwrap_or(u16::MAX),
             idle,
             busy,
             starting: inner.starting.load(Ordering::Acquire),
@@ -1296,11 +1322,21 @@ struct Manager {
     spawner: Spawner,
     members: BTreeMap<u16, Member>,
     /// Killed workers whose exit is not yet seen. They still hold their
-    /// memory, so they count against the one member above the size.
+    /// memory, so they count against the one member above the target.
     exiting: Vec<ChildHandle>,
     next_generation: u32,
     failures: u32,
     backoff_until: Option<tokio::time::Instant>,
+    /// The workers the pool keeps now: `min_size` ≤ `target` ≤ `size`. It
+    /// takes the place of `size` in `reconcile` and in the free-slot test
+    /// of `place_ready`.
+    target: usize,
+}
+
+/// `convert_pool_size{pool,bound}`: the pool's `min`, `max` and current
+/// `target`.
+fn pool_size_gauge(pool: &'static str, bound: &'static str) -> metrics::Gauge {
+    metrics::gauge!("convert_pool_size", "pool" => pool, "bound" => bound)
 }
 
 impl Manager {
@@ -1380,14 +1416,15 @@ impl Manager {
         if pool.draining.load(Ordering::Acquire) || self.backoff_until.is_some() {
             return;
         }
-        // At most one member above the size: a worker being replaced and
+        // At most one member above the target: a worker being replaced and
         // its replacement, one pair at a time. Workers due together are thus
         // replaced in turn, and the memory budget holds one overlap per pool.
         // A hole (a worker that died or was killed) is filled at once, since
-        // it leaves the members below the size.
-        let size = usize::from(self.spec.size);
+        // it leaves the members below the target. The target is at most the
+        // size, so the worst case is the same as for a fixed pool.
+        let target = self.target;
         self.exiting.retain(|child| !child.has_exited());
-        while self.standing() < size && self.members.len() + self.exiting.len() <= size {
+        while self.standing() < target && self.members.len() + self.exiting.len() <= target {
             let slot = (0..=u16::MAX)
                 .find(|s| !self.members.contains_key(s))
                 .unwrap_or(u16::MAX);
@@ -1505,7 +1542,7 @@ impl Manager {
     ///   that already holds that permit takes the new worker.
     /// - If it is leased, the new worker waits outside the idle list until
     ///   it leaves (`release_one`): the pool never runs more jobs at once
-    ///   than its size.
+    ///   than its target.
     ///
     /// The retire happens inside the critical section. Before, a lease that
     /// ended between the retire and the lock saw its worker retired with
@@ -1520,8 +1557,11 @@ impl Manager {
             // retired after the replacement is in `waiting` (and releases it).
             // A free lease slot first: after a crash beside a replacement,
             // the new worker fills the hole instead of waiting beside
-            // another leased incumbent, so the pool serves at its size.
-            let vacant = idle.workers.len() + idle.leased.len() < usize::from(self.spec.size);
+            // another leased incumbent, so the pool serves at its target.
+            // The target, not the size: below the size, a test against the
+            // size would always find a free slot, and a replacement would
+            // never retire its incumbent.
+            let vacant = idle.workers.len() + idle.leased.len() < self.target;
             let replaced = self
                 .members
                 .iter()
