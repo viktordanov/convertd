@@ -920,7 +920,7 @@
           "target": {
             "type": "integer",
             "format": "int32",
-            "description": "Configured number of workers.",
+            "description": "Workers the pool keeps now, between its minimum and its maximum. 0\nwhen the pool is scaled to zero.",
             "minimum": 0
           }
         }
@@ -949,7 +949,7 @@
           },
           "status": {
             "type": "string",
-            "description": "- `ready`: taking conversions.\n- `starting`: workers are still warming up.\n- `draining`: shutting down; in-flight jobs are finishing.\n- `degraded`: a pool has no healthy worker.",
+            "description": "- `ready`: taking conversions. A pool scaled to zero is ready: its next\n  request starts a worker.\n- `starting`: workers are still warming up.\n- `draining`: shutting down; in-flight jobs are finishing.\n- `degraded`: a pool has no live worker and needs one: its minimum is at\n  least 1, or its last worker start failed.",
             "enum": [
               "ready",
               "starting",

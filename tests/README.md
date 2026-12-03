@@ -53,11 +53,11 @@ The integration tests:
 | `convert_bundle.rs` | `output=images` and `output=bundle` through the fake engine: the tar.zst archive, page selection, render limits, warnings, and the disk budget that open downloads give back | No |
 | `detect.rs` | Format detection from the bytes, with ZIP and OLE2 files that the test builds, hostile OLE2 directories included | No |
 | `errors.rs` | Errors over HTTP: auth, request IDs, fallbacks and the panic layer | No |
-| `ops.rs` | The probes, `/v1/capabilities`, `/metrics`, `convertd healthcheck` and the drain. On Linux, also that another process of the server's UID cannot read the environment of the server or of `convertd healthcheck` | Four tests: `SIGTERM` on the binary with the fake engine and with the fake worker, and the two environment checks |
+| `ops.rs` | The probes, `/v1/capabilities`, `/metrics`, `convertd healthcheck` and the drain. On Linux, also that another process of the server's UID cannot read the environment of the server or of `convertd healthcheck` | The tests that start the binary (`SIGTERM` with the fake engine and with the fake worker, a second server, a queue timeout, the worker CPU metric, a pool that scales to zero) and the two environment checks |
 | `observability.rs` | Every metric that `deploy/observability/` names is on `/metrics`: the scan of the files, and a scrape of the binary with the fake worker after a few requests | The scrape only |
 | `openapi_spec.rs` | The cheap invariants of the spec that `convertd openapi` emits | No |
 | `upload.rs` | The streamed upload: digests, part rules, caps, the disk budget, and stalled, slow and vanished clients | No |
-| `pool.rs` | The worker pool with `test` workers (the fake worker), including the RSS kill of a worker during its call | Yes |
+| `pool.rs` | The worker pool with `test` workers (the fake worker), including the RSS kill of a worker during its call, and a pool that grows and retires idle workers between its minimum and maximum | Yes |
 | `process.rs` | Spawning, scoped reaping and process-group kills. Some cases run on Linux only | Yes |
 | `not_dumpable.rs` | A `test` worker cannot read the environment of a supervisor that is not dumpable, and the supervisor still reads its own `/proc` entries and the worker's RSS. Linux only, in a binary of its own, because the flag stays on the test process. It skips when the process has `CAP_SYS_PTRACE` | Yes |
 | `reap_race.rs` | A worker that the process-wide reaper finds only in its stray pass still has its process group killed. Linux only, in a binary of its own, because the stray pass waits on every child of the test process | Yes |
@@ -128,7 +128,7 @@ A fixture that must get to the office queue is a DOCX with the marker in a store
 | `ci` | Every push to `main` and every pull request | All except `slow_*` | 60 s |
 | `full` | The manual and monthly CI run | All | 2 min |
 
-A test that does more than about 2 s of work, or sleeps past 5 s, has a name that starts with `slow_`. A test that waits on a real deadline, such as the 5 s minimum timeout, can stay in the push run. The `slow_` tests are in `convert_pdf.rs`, `process.rs`, `ops.rs`, `peak_heap.rs`, `upload.rs`, `rss_linux.rs`, `engines_office.rs` and `engines_render.rs`.
+A test that does more than about 2 s of work, or sleeps past 5 s, has a name that starts with `slow_`. A test that waits on a real deadline, such as the 5 s minimum timeout, can stay in the push run. The `slow_` tests are in `convert_pdf.rs`, `process.rs`, `pool.rs`, `ops.rs`, `peak_heap.rs`, `upload.rs`, `rss_linux.rs`, `engines_office.rs` and `engines_render.rs`.
 
 The `ci` profile leaves out these tests with the filter `not test(/^slow_/)`. The filter matches the start of the full test name. An integration test has its function name as its name. A unit test has its module path first, such as `config::tests::`, so the filter does not leave out a unit test named `slow_…`.
 

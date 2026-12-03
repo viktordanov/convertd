@@ -30,8 +30,20 @@ use crate::worker::Role;
 /// How long a worker may take from spawn to `Ready`, warm-up included.
 pub const START_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How often idle workers are checked for `WORKER_MAX_AGE_SECONDS`.
+/// How often idle workers are checked for `WORKER_MAX_AGE_SECONDS`, and for
+/// `WORKER_IDLE_SECONDS` in a pool whose minimum is below its maximum.
 pub const AGE_CHECK: Duration = Duration::from_secs(30);
+
+/// The idle check of a pool: [`AGE_CHECK`], or in a pool that shrinks
+/// every half idle time, at most [`AGE_CHECK`] and at least 1 s. A worker
+/// retires at most one check after its idle time.
+pub fn age_check(min: usize, max: usize, idle: Duration) -> Duration {
+    if min < max {
+        AGE_CHECK.min(idle / 2).max(Duration::from_secs(1))
+    } else {
+        AGE_CHECK
+    }
+}
 
 /// The engines that `serve` hands to the HTTP layer.
 pub struct Selected {
@@ -77,9 +89,9 @@ impl EngineHandle {
 /// Readiness over the two pools (the spec's `Readiness`):
 ///
 /// - `draining` after `drain`;
-/// - `ready` when every pool has a live `Ready` worker, idle or busy;
+/// - `ready` when every pool is ready (see [`pool_ready`]);
 /// - `starting` while some pool has never been ready;
-/// - `degraded` when a pool was ready once and has no live worker now.
+/// - `degraded` when a pool was ready once and is not ready now.
 pub struct PoolReadiness {
     office: Pool,
     render: Pool,
@@ -101,11 +113,19 @@ fn pool_status(pool: &Pool) -> (PoolStatus, crate::engines::pool::PoolStatus) {
     (counts, status)
 }
 
+/// Whether one pool can take a lease: it has a live `Ready` worker, idle or
+/// busy, or its minimum is 0 and a lease would wait for a start rather than
+/// fail. That is a pool that has been ready once and whose last start did
+/// not fail, so an engine that cannot start still reads `degraded`.
+pub fn pool_ready(p: &crate::engines::pool::PoolStatus) -> bool {
+    p.idle + p.busy > 0 || (p.min == 0 && p.ready_once && !p.backoff)
+}
+
 /// The readiness of a set of pool states (pure, for tests).
 pub fn readiness_of(pools: &[crate::engines::pool::PoolStatus]) -> ReadinessStatus {
     if pools.iter().any(|p| p.draining) {
         ReadinessStatus::Draining
-    } else if pools.iter().all(|p| p.idle + p.busy > 0) {
+    } else if pools.iter().all(pool_ready) {
         ReadinessStatus::Ready
     } else if pools.iter().any(|p| !p.ready_once) {
         ReadinessStatus::Starting
@@ -183,7 +203,7 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
     .map(|_| PathBuf::from(crate::engines::pool::CGROUP_MEMORY_EVENTS));
     let spec = |name: &'static str,
                 role: Role,
-                size: usize,
+                (min, size): (usize, usize),
                 queue_capacity: usize,
                 limits: crate::engines::config::PoolLimits| PoolSpec {
         name,
@@ -194,11 +214,13 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
         env: env.clone(),
         init: init.clone(),
         size: u16::try_from(size).unwrap_or(u16::MAX),
+        min_size: u16::try_from(min).unwrap_or(u16::MAX),
+        idle_timeout: engines.worker_idle,
         max_jobs: limits.max_jobs,
         max_rss: limits.max_rss_mb.saturating_mul(1 << 20),
         kill_rss: limits.kill_rss_mb.saturating_mul(1 << 20),
         max_age: engines.worker_max_age,
-        age_check: AGE_CHECK,
+        age_check: age_check(min, size, engines.worker_idle),
         queue_capacity,
         queue_wait: engines.queue_wait,
         start_timeout: START_TIMEOUT,
@@ -208,7 +230,7 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
         spec(
             "office",
             office_role,
-            engines.office_workers,
+            (engines.office_min_workers, engines.office_workers),
             engines.queue_capacity,
             engines.office,
         ),
@@ -218,7 +240,7 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
         spec(
             "render",
             render_role,
-            engines.render_workers,
+            (engines.render_min_workers, engines.render_workers),
             engines.render_workers.saturating_mul(2),
             engines.render,
         ),
@@ -226,7 +248,10 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
     );
     tracing::info!(
         office_workers = engines.office_workers,
+        office_min_workers = engines.office_min_workers,
         render_workers = engines.render_workers,
+        render_min_workers = engines.render_min_workers,
+        worker_idle_seconds = engines.worker_idle.as_secs(),
         office_kill_rss_mb = engines.office.kill_rss_mb,
         render_kill_rss_mb = engines.render.kill_rss_mb,
         level_b,
@@ -274,12 +299,22 @@ mod tests {
     fn pool(idle: usize, busy: usize, ready_once: bool, draining: bool) -> Raw {
         Raw {
             target: 1,
+            min: 1,
             idle,
             busy,
             ready_once,
             draining,
             ..Raw::default()
         }
+    }
+
+    #[test]
+    fn only_a_pool_that_shrinks_checks_more_often() {
+        let s = Duration::from_secs;
+        assert_eq!(age_check(2, 2, s(1)), AGE_CHECK);
+        assert_eq!(age_check(1, 2, s(300)), AGE_CHECK);
+        assert_eq!(age_check(0, 2, s(30)), s(15));
+        assert_eq!(age_check(0, 2, s(1)), s(1));
     }
 
     #[test]
@@ -293,5 +328,27 @@ mod tests {
         assert_eq!(readiness_of(&[ready, new]), ReadinessStatus::Starting);
         assert_eq!(readiness_of(&[ready, lost]), ReadinessStatus::Degraded);
         assert_eq!(readiness_of(&[draining, ready]), ReadinessStatus::Draining);
+
+        // A pool with a minimum of 0 and no worker.
+        let zero = Raw {
+            target: 0,
+            min: 0,
+            ..lost
+        };
+        assert_eq!(readiness_of(&[ready, zero]), ReadinessStatus::Ready);
+        let failed = Raw {
+            backoff: true,
+            target: 1,
+            ..zero
+        };
+        assert_eq!(readiness_of(&[ready, failed]), ReadinessStatus::Degraded);
+        let never = Raw {
+            ready_once: false,
+            ..zero
+        };
+        assert_eq!(readiness_of(&[ready, never]), ReadinessStatus::Starting);
+        assert_eq!(readiness_of(&[zero, zero]), ReadinessStatus::Ready);
+        // A minimum of 1 with no worker is not ready, as before.
+        assert_eq!(readiness_of(&[zero, lost]), ReadinessStatus::Degraded);
     }
 }

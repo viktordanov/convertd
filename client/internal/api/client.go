@@ -588,7 +588,8 @@ type PoolStatus struct {
 	// Idle Warm workers waiting for a job.
 	Idle int32 `json:"idle"`
 
-	// Target Configured number of workers.
+	// Target Workers the pool keeps now, between its minimum and its maximum. 0
+	// when the pool is scaled to zero.
 	Target int32 `json:"target"`
 }
 
@@ -599,17 +600,22 @@ type Readiness struct {
 		Render PoolStatus `json:"render"`
 	} `json:"pools"`
 
-	// Status - `ready`: taking conversions.
+	// Status - `ready`: taking conversions. A pool scaled to zero is ready: its next
+	//   request starts a worker.
 	// - `starting`: workers are still warming up.
 	// - `draining`: shutting down; in-flight jobs are finishing.
-	// - `degraded`: a pool has no healthy worker.
+	// - `degraded`: a pool has no live worker and needs one: its minimum is at
+	//   least 1, or its last worker start failed.
 	Status ReadinessStatus `json:"status"`
 }
 
-// ReadinessStatus - `ready`: taking conversions.
-// - `starting`: workers are still warming up.
-// - `draining`: shutting down; in-flight jobs are finishing.
-// - `degraded`: a pool has no healthy worker.
+// ReadinessStatus - `ready`: taking conversions. A pool scaled to zero is ready: its next
+//
+//		request starts a worker.
+//	  - `starting`: workers are still warming up.
+//	  - `draining`: shutting down; in-flight jobs are finishing.
+//	  - `degraded`: a pool has no live worker and needs one: its minimum is at
+//	    least 1, or its last worker start failed.
 type ReadinessStatus string
 
 // ServiceInfo defines model for ServiceInfo.

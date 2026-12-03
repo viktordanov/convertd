@@ -102,6 +102,8 @@ fn base_spec(dir: &Path, name: &'static str, role: Role, init: Init) -> PoolSpec
         env: WorkerEnv::from_vars(std::env::vars_os(), Paper::A4),
         init,
         size: 1,
+        min_size: 1,
+        idle_timeout: Duration::from_secs(300),
         max_jobs: 1_000,
         max_rss: u64::MAX,
         kill_rss: u64::MAX,

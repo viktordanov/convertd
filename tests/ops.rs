@@ -912,3 +912,56 @@ fn the_healthcheck_environment_is_closed_to_its_own_uid() {
     let _ = probe.kill();
     let _ = probe.wait();
 }
+
+#[cfg(feature = "test-hooks")]
+/// The JSON body of a `/readyz` answer.
+fn readyz_body(answer: &str) -> Value {
+    let body = answer.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+/// With a minimum of 0, both pools retire their boot workers. A pool at
+/// zero that has been ready stays ready, so the probes keep the pod in
+/// service, and the next conversion starts the workers it needs.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn slow_readyz_stays_ready_when_a_pool_scales_to_zero() {
+    let served = Served::start(
+        "scale-zero",
+        &[
+            ("TEST_ENGINE", "worker"),
+            ("OFFICE_WORKERS", "2"),
+            ("RENDER_WORKERS", "2"),
+            ("OFFICE_MIN_WORKERS", "0"),
+            ("RENDER_MIN_WORKERS", "0"),
+            ("WORKER_IDLE_SECONDS", "1"),
+        ],
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let answer = served.get("/readyz");
+        let body = readyz_body(&answer);
+        if body["pools"]["office"]["target"] == 0 && body["pools"]["render"]["target"] == 0 {
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert_eq!(body["status"], "ready", "{answer}");
+            assert_eq!(body["pools"]["office"]["idle"], 0, "{answer}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pools never scaled to zero: {answer}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let answer = exchange(
+        &mut served.connect(),
+        &raw_convert(&docx(), Some(r#"{"output":"images"}"#)),
+    );
+    let head = String::from_utf8_lossy(&answer[..answer.len().min(600)]).into_owned();
+    assert_eq!(status_line(&answer), 200, "{head}");
+    let answer = served.get("/readyz");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(readyz_body(&answer)["status"], "ready", "{answer}");
+    served.sigterm();
+    assert!(served.wait_exit().success());
+}

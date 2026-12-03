@@ -265,16 +265,18 @@ This is every variable that an operator can set. An empty value counts as unset.
 | `SWAGGER_ENABLED` | `true` | Serves the spec at `/swagger/doc.json` |
 | `BUILD_INFO_PATH` | `/opt/convertd/build-info.json` | Engine versions, fonts and their code point coverage, written at image build |
 | `FONTS_PATH` | `/etc/convertd/fonts.json` | The metric-compatible font table |
-| `OFFICE_WORKERS` | half of the CPUs, at least 1 | Office worker processes |
-| `RENDER_WORKERS` | all of the CPUs | Render worker processes |
-| `QUEUE_CAPACITY` | 2 × `OFFICE_WORKERS` | Requests that may wait for an office worker |
+| `OFFICE_WORKERS` | half of the CPUs, at least 1 | The most office worker processes |
+| `RENDER_WORKERS` | all of the CPUs | The most render worker processes |
+| `OFFICE_MIN_WORKERS`, `RENDER_MIN_WORKERS` | `OFFICE_WORKERS`, `RENDER_WORKERS` | The fewest workers of the pool, 0 up to its maximum. Below the maximum, the pool grows when a request waits and retires idle workers ([engines/README.md](engines/README.md#scaling)). It boots at least one worker |
+| `WORKER_IDLE_SECONDS` | `300` | Idle time after which a worker above its pool's minimum is retired. Used only by a pool whose minimum is below its maximum |
+| `QUEUE_CAPACITY` | 2 × `OFFICE_WORKERS` | Requests that may wait for an office worker. At least 1 when `OFFICE_MIN_WORKERS` is below `OFFICE_WORKERS` |
 | `QUEUE_WAIT_SECONDS` | `10` | The longest wait in that queue; beyond it, 429 |
 | `WORKER_MAX_JOBS` | `50` | Conversions before a worker is replaced. A `Ping` and an `Inspect` do not count |
 | `OFFICE_MAX_JOBS` | `200`, or `WORKER_MAX_JOBS` when that is set | The same, for the office pool |
 | `RENDER_MAX_JOBS` | `WORKER_MAX_JOBS` | The same, for the render pool |
 | `WORKER_MAX_RSS_MB` | `1024` | Private memory (`RssAnon` + `RssShmem`) above which a worker is replaced after its job |
 | `OFFICE_MAX_RSS_MB`, `RENDER_MAX_RSS_MB` | `WORKER_MAX_RSS_MB` | The same, for one pool |
-| `WORKER_MAX_AGE_SECONDS` | `3600` | Age at which an idle worker is replaced |
+| `WORKER_MAX_AGE_SECONDS` | `3600` | Age at which an idle worker is replaced. In a pool whose minimum is below its maximum, the age counts from the first call, and a worker that never served a call is replaced only if its memory grew |
 | `WORKER_KILL_RSS_MB` | `2048` | Private memory at which a worker is killed during a job |
 | `OFFICE_KILL_RSS_MB`, `RENDER_KILL_RSS_MB` | `WORKER_KILL_RSS_MB` | The same, for one pool |
 | `LO_PROGRAM_DIR` | `/opt/libreoffice/program` | The LibreOffice program folder |

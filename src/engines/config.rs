@@ -76,10 +76,18 @@ pub struct PoolLimits {
 /// The engine variables of the configuration table in `src/README.md`.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
-    /// Default: half of the CPUs, at least 1.
+    /// The office pool's maximum. Default: half of the CPUs, at least 1.
     pub office_workers: usize,
-    /// Default: all of the CPUs.
+    /// The render pool's maximum. Default: all of the CPUs.
     pub render_workers: usize,
+    /// The fewest office workers the pool keeps, 0 to `office_workers`.
+    /// Default: `office_workers`, so the pool never shrinks.
+    pub office_min_workers: usize,
+    /// The fewest render workers the pool keeps, 0 to `render_workers`.
+    /// Default: `render_workers`.
+    pub render_min_workers: usize,
+    /// Retire an idle worker above its pool's minimum after this long.
+    pub worker_idle: Duration,
     /// Waiters allowed on the office pool. Default: 2 × `office_workers`.
     pub queue_capacity: usize,
     pub queue_wait: Duration,
@@ -109,6 +117,21 @@ impl EngineConfig {
     pub fn from_env(env: &Env) -> Result<Self, ConfigError> {
         let cpus = env.cpus();
         let office_workers = env.positive("OFFICE_WORKERS", (cpus / 2).max(1))?;
+        let render_workers = env.positive("RENDER_WORKERS", cpus)?;
+        let office_min_workers =
+            min_workers(env, "OFFICE_MIN_WORKERS", "OFFICE_WORKERS", office_workers)?;
+        let render_min_workers =
+            min_workers(env, "RENDER_MIN_WORKERS", "RENDER_WORKERS", render_workers)?;
+        let queue_capacity = env.parse("QUEUE_CAPACITY", 2 * office_workers)?;
+        // A pool grows only for a lease that waits, and a full queue refuses
+        // a lease before it waits. Without a queue, a shrunk office pool
+        // would never grow again.
+        if queue_capacity == 0 && office_min_workers < office_workers {
+            return Err(ConfigError::new(
+                "QUEUE_CAPACITY",
+                "must be at least 1 when OFFICE_MIN_WORKERS is below OFFICE_WORKERS",
+            ));
+        }
         let worker_max_jobs = env.positive("WORKER_MAX_JOBS", 50)?;
         let worker_max_rss_mb = env.positive("WORKER_MAX_RSS_MB", 1024)?;
         let worker_kill_rss_mb = env.positive("WORKER_KILL_RSS_MB", 2048)?;
@@ -136,8 +159,11 @@ impl EngineConfig {
                 worker_max_jobs,
             )?,
             office_workers,
-            render_workers: env.positive("RENDER_WORKERS", cpus)?,
-            queue_capacity: env.parse("QUEUE_CAPACITY", 2 * office_workers)?,
+            render_workers,
+            office_min_workers,
+            render_min_workers,
+            worker_idle: env.positive_seconds("WORKER_IDLE_SECONDS", 300)?,
+            queue_capacity,
             queue_wait: env.seconds("QUEUE_WAIT_SECONDS", 10)?,
             worker_max_jobs,
             worker_max_rss_mb,
@@ -150,6 +176,24 @@ impl EngineConfig {
             default_paper: env.parse("DEFAULT_PAPER", Paper::A4)?,
         })
     }
+}
+
+/// A pool's minimum `name`: 0 to the maximum `max` (`max_name`), and `max`
+/// when unset.
+fn min_workers(
+    env: &Env,
+    name: &'static str,
+    max_name: &str,
+    max: usize,
+) -> Result<usize, ConfigError> {
+    let min = env.parse(name, max)?;
+    if min > max {
+        return Err(ConfigError::new(
+            name,
+            format!("must be at most {max_name} ({max}), got {min}"),
+        ));
+    }
+    Ok(min)
 }
 
 #[cfg(test)]
@@ -200,6 +244,55 @@ mod tests {
         assert!(
             EngineConfig::from_env(&Env::from_pairs([("RENDER_KILL_RSS_MB", "0")], 2)).is_err(),
             "a limit of 0 is refused"
+        );
+    }
+
+    fn refused(pairs: &[(&str, &str)]) -> String {
+        EngineConfig::from_env(&Env::from_pairs(pairs.iter().copied(), 4))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn each_minimum_defaults_to_its_maximum() {
+        let e = engines(&[("OFFICE_WORKERS", "3"), ("RENDER_WORKERS", "5")]);
+        assert_eq!((e.office_min_workers, e.render_min_workers), (3, 5));
+        assert_eq!(e.worker_idle, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn a_minimum_may_be_zero_but_not_above_its_maximum() {
+        let e = engines(&[("OFFICE_MIN_WORKERS", "0"), ("RENDER_MIN_WORKERS", "0")]);
+        assert_eq!((e.office_min_workers, e.render_min_workers), (0, 0));
+        let err = refused(&[("OFFICE_WORKERS", "2"), ("OFFICE_MIN_WORKERS", "3")]);
+        assert!(err.contains("OFFICE_MIN_WORKERS"), "{err}");
+        assert!(err.contains("OFFICE_WORKERS (2)"), "{err}");
+        let err = refused(&[("RENDER_WORKERS", "2"), ("RENDER_MIN_WORKERS", "3")]);
+        assert!(err.contains("RENDER_MIN_WORKERS"), "{err}");
+    }
+
+    #[test]
+    fn a_zero_queue_is_refused_only_for_a_shrinking_office_pool() {
+        let err = refused(&[
+            ("OFFICE_WORKERS", "2"),
+            ("OFFICE_MIN_WORKERS", "1"),
+            ("QUEUE_CAPACITY", "0"),
+        ]);
+        assert!(err.contains("QUEUE_CAPACITY"), "{err}");
+        let e = engines(&[("OFFICE_WORKERS", "2"), ("QUEUE_CAPACITY", "0")]);
+        assert_eq!(e.queue_capacity, 0);
+        // The render queue is fixed at twice the maximum, never 0.
+        let e = engines(&[("RENDER_MIN_WORKERS", "0"), ("QUEUE_CAPACITY", "0")]);
+        assert_eq!(e.render_min_workers, 0);
+    }
+
+    #[test]
+    fn an_idle_time_of_zero_is_refused() {
+        let err = refused(&[("WORKER_IDLE_SECONDS", "0")]);
+        assert!(err.contains("WORKER_IDLE_SECONDS"), "{err}");
+        assert_eq!(
+            engines(&[("WORKER_IDLE_SECONDS", "30")]).worker_idle,
+            Duration::from_secs(30)
         );
     }
 }

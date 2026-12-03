@@ -25,10 +25,12 @@ pub struct Readiness {
     pub pools: Pools,
 }
 
-/// - `ready`: taking conversions.
+/// - `ready`: taking conversions. A pool scaled to zero is ready: its next
+///   request starts a worker.
 /// - `starting`: workers are still warming up.
 /// - `draining`: shutting down; in-flight jobs are finishing.
-/// - `degraded`: a pool has no healthy worker.
+/// - `degraded`: a pool has no live worker and needs one: its minimum is at
+///   least 1, or its last worker start failed.
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadinessStatusDto {
@@ -46,7 +48,8 @@ pub struct Pools {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PoolStatus {
-    /// Configured number of workers.
+    /// Workers the pool keeps now, between its minimum and its maximum. 0
+    /// when the pool is scaled to zero.
     pub target: u32,
     /// Warm workers waiting for a job.
     pub idle: u32,

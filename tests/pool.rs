@@ -46,6 +46,8 @@ fn spec(name: &str, size: u16) -> PoolSpec {
             ..Init::default()
         },
         size,
+        min_size: size,
+        idle_timeout: Duration::from_secs(300),
         max_jobs: 1_000_000,
         max_rss: u64::MAX,
         kill_rss: u64::MAX,
@@ -62,8 +64,10 @@ fn start(spec: PoolSpec) -> Pool {
     Pool::start(spec, Spawner::new(ReaperMode::Owned).unwrap())
 }
 
+/// Starts the pool and waits for its boot workers: the minimum, at least
+/// one.
 async fn ready(spec: PoolSpec) -> Pool {
-    let size = spec.size as usize;
+    let size = usize::from(spec.min_size.max(1));
     let pool = start(spec);
     assert!(
         pool.wait_idle(size, Duration::from_secs(20)).await,
@@ -1622,5 +1626,955 @@ async fn a_cpu_burn_reports_its_cpu_time() {
         drop(lease);
         finish(pool, "burn").await;
     })
+    .await;
+}
+
+/// A pool spec whose minimum is below its maximum, with its own name.
+fn scaled(name: &'static str, min: u16, max: u16) -> PoolSpec {
+    let mut spec = spec(name, max);
+    spec.name = name;
+    spec.min_size = min;
+    spec
+}
+
+/// What a [`Sampler`] saw.
+#[derive(Debug, Default)]
+struct Samples {
+    most_starting: usize,
+    most_live: usize,
+    fewest_live: usize,
+    /// Members plus exiting workers: the processes that hold memory.
+    most_members: usize,
+    most_target: u16,
+    fewest_target: u16,
+    /// The distinct live counts (`idle + busy`), in order.
+    live_steps: Vec<usize>,
+    /// The distinct readiness values of the pool alone, in order.
+    readiness: Vec<convertd::domain::readiness::ReadinessStatus>,
+    /// Samples where the members passed the target + 1 (the overlap rule).
+    over_target: usize,
+}
+
+/// Samples a pool every 2 ms until it is stopped.
+struct Sampler {
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<Samples>,
+}
+
+impl Sampler {
+    fn start(pool: &Pool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = {
+            let (pool, stop) = (pool.clone(), Arc::clone(&stop));
+            tokio::spawn(async move {
+                let mut seen = Samples {
+                    fewest_target: u16::MAX,
+                    fewest_live: usize::MAX,
+                    ..Samples::default()
+                };
+                while !stop.load(Ordering::Relaxed) {
+                    let members = pool.members();
+                    let s = pool.status();
+                    seen.most_starting = seen.most_starting.max(s.starting);
+                    seen.most_live = seen.most_live.max(s.idle + s.busy);
+                    seen.fewest_live = seen.fewest_live.min(s.idle + s.busy);
+                    seen.most_members = seen.most_members.max(members);
+                    seen.most_target = seen.most_target.max(s.target);
+                    seen.fewest_target = seen.fewest_target.min(s.target);
+                    if members > usize::from(s.target) + 1 {
+                        seen.over_target += 1;
+                    }
+                    let live = s.idle + s.busy;
+                    if seen.live_steps.last() != Some(&live) {
+                        seen.live_steps.push(live);
+                    }
+                    let readiness = convertd::engines::select::readiness_of(&[s]);
+                    if seen.readiness.last() != Some(&readiness) {
+                        seen.readiness.push(readiness);
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                seen
+            })
+        };
+        Self { stop, task }
+    }
+
+    async fn stop(self) -> Samples {
+        self.stop.store(true, Ordering::Relaxed);
+        within(Duration::from_secs(5), "the sampler stopped", self.task)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_starts_at_its_minimum() {
+    within(TEST, "a_pool_starts_at_its_minimum", async {
+        let spec = scaled("scale-min", 1, 3);
+        let pool = start(spec);
+        let sampler = Sampler::start(&pool);
+        assert!(pool.wait_idle(1, Duration::from_secs(20)).await);
+        // Long enough for a second or third start to show.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let seen = sampler.stop().await;
+        let status = pool.status();
+        assert_eq!(status.target, 1, "{status:?}");
+        assert!(seen.most_starting <= 1 && seen.most_live == 1, "{seen:?}");
+        finish(pool, "scale-min").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_with_min_zero_boots_one_worker() {
+    within(TEST, "a_pool_with_min_zero_boots_one_worker", async {
+        let pool = ready(scaled("scale-boot", 0, 2)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let status = pool.status();
+        assert!(status.ready_once, "{status:?}");
+        assert_eq!(
+            (status.target, status.idle, status.starting),
+            (1, 1, 0),
+            "{status:?}"
+        );
+        finish(pool, "scale-boot").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_lease_grows_the_pool() {
+    within(TEST, "a_waiting_lease_grows_the_pool", async {
+        let mut spec = scaled("grow", 1, 3);
+        spec.init.test.ready_delay_ms = 100;
+        let pool = ready(spec).await;
+        let held = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        assert_eq!(held.worker_ref().unwrap().generation, 1);
+        let started = Instant::now();
+        let mut grown = pool.lease(after(3000), Admission::Queue).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(grown.worker_ref().unwrap().generation, 2);
+        assert!(
+            grown.spawned_on_path().is_some(),
+            "the start was not on the path"
+        );
+        grown.call(Op::Ping, after(5000)).await.unwrap();
+        assert_eq!(pool.status().target, 2);
+        drop((held, grown));
+        finish(pool, "grow").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn growth_stops_at_the_maximum() {
+    within(TEST, "growth_stops_at_the_maximum", async {
+        let mut spec = scaled("grow-max", 1, 2);
+        spec.init.test.ready_delay_ms = 50;
+        let pool = ready(spec).await;
+        let sampler = Sampler::start(&pool);
+        let a = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        let b = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let mut lease = pool.lease(after(10_000), Admission::Queue).await?;
+                    lease
+                        .call(test_op(TestOp::Sleep { ms: 20 }), after(5000))
+                        .await
+                        .map_err(|_| LeaseError::Unavailable)?;
+                    Ok::<_, LeaseError>(lease.worker_ref().unwrap().generation)
+                })
+            })
+            .collect();
+        // Give the waiters time to ask for more than the maximum.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pool.status().waiting, 3);
+        drop((a, b));
+        for waiter in waiters {
+            let generation = waiter.await.unwrap().expect("a waiter got no worker");
+            assert!(generation <= 2, "a third worker served: {generation}");
+        }
+        let seen = sampler.stop().await;
+        assert_eq!(seen.most_target, 2, "{seen:?}");
+        assert!(
+            seen.most_members <= 2,
+            "members above the maximum: {seen:?}"
+        );
+        finish(pool, "grow-max").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_pool_never_grows() {
+    within(TEST, "a_default_pool_never_grows", async {
+        let pool = ready(spec("no-grow", 1)).await;
+        let held = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        let waiter = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.lease(after(5000), Admission::Queue).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let status = pool.status();
+        assert_eq!((status.target, status.starting), (1, 0), "{status:?}");
+        drop(held);
+        let lease = waiter.await.unwrap().unwrap();
+        assert_eq!(lease.worker_ref().unwrap().generation, 1);
+        drop(lease);
+        finish(pool, "no-grow").await;
+    })
+    .await;
+}
+
+/// Polls `cond` every 2 ms; fails the test naming `what` after `limit`.
+async fn until(limit: Duration, what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !cond() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {limit:?}: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// A scaled pool that retires a worker after `idle_ms` idle, checked every
+/// 50 ms.
+fn idling(name: &'static str, min: u16, max: u16, idle_ms: u64) -> PoolSpec {
+    let mut spec = scaled(name, min, max);
+    spec.idle_timeout = Duration::from_millis(idle_ms);
+    spec.age_check = Duration::from_millis(50);
+    spec
+}
+
+/// Leases `n` workers at once, growing the pool to `n`.
+async fn hold(pool: &Pool, n: usize) -> Vec<convertd::engines::pool::Lease> {
+    let leases = (0..n).map(|_| {
+        let pool = pool.clone();
+        async move { pool.lease(after(10_000), Admission::Queue).await.unwrap() }
+    });
+    futures_util::future::join_all(leases).await
+}
+
+/// The `reason` of each `worker retired` line of the pool named `pool`.
+fn retired_reasons(logs: &Mutex<Vec<u8>>, pool: &str) -> Vec<String> {
+    let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["message"] == "worker retired" && v["pool"] == pool)
+        .map(|v| v["reason"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_workers_above_the_minimum_retire_one_at_a_time() {
+    within(
+        TEST,
+        "idle_workers_above_the_minimum_retire_one_at_a_time",
+        async {
+            let logs = captured_logs();
+            let pool = ready(idling("retire-steps", 1, 3, 300)).await;
+            drop(hold(&pool, 3).await);
+            assert_eq!(pool.status().target, 3);
+            let sampler = Sampler::start(&pool);
+            until(Duration::from_secs(10), "the pool shrank to 1", || {
+                pool.status().target == 1
+            })
+            .await;
+            // Long enough for a retirement below the minimum to show.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let seen = sampler.stop().await;
+            assert_eq!(seen.live_steps, vec![3, 2, 1], "{seen:?}");
+            assert_eq!(seen.most_starting, 0, "a worker started: {seen:?}");
+            assert_eq!(retired_reasons(&logs, "retire-steps"), vec!["idle", "idle"]);
+            finish(pool, "retire-steps").await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_with_min_zero_retires_to_zero() {
+    within(TEST, "a_pool_with_min_zero_retires_to_zero", async {
+        let pool = ready(idling("retire-zero", 0, 2, 200)).await;
+        drop(hold(&pool, 2).await);
+        let sampler = Sampler::start(&pool);
+        until(Duration::from_secs(10), "the pool shrank to 0", || {
+            pool.status().target == 0
+        })
+        .await;
+        // No worker comes back while nothing asks for one.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let seen = sampler.stop().await;
+        assert_eq!(seen.live_steps, vec![2, 1, 0], "{seen:?}");
+        assert_eq!(seen.most_starting, 0, "a worker started: {seen:?}");
+        let status = pool.status();
+        assert_eq!(
+            (status.target, status.idle, status.busy),
+            (0, 0, 0),
+            "{status:?}"
+        );
+        finish(pool, "retire-zero").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leased_worker_is_never_retired() {
+    within(TEST, "a_leased_worker_is_never_retired", async {
+        let pool = ready(idling("retire-leased", 0, 2, 200)).await;
+        let leases = hold(&pool, 2).await;
+        let pids: Vec<u32> = leases.iter().map(|l| l.pid().unwrap()).collect();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(pids.iter().all(|&pid| !gone(pid)), "a leased worker went");
+        assert_eq!(pool.status().target, 2);
+        drop(leases);
+        finish(pool, "retire-leased").await;
+    })
+    .await;
+}
+
+/// A line of the test binary's Prometheus output, by its exact series.
+fn series(name_and_labels: &str) -> Option<f64> {
+    let prefix = format!("{name_and_labels} ");
+    prometheus()
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_counts_under_reason_idle() {
+    within(TEST, "a_retirement_counts_under_reason_idle", async {
+        prometheus();
+        let pool = ready(idling("retire-metric", 0, 2, 200)).await;
+        let bound = |b: &str| {
+            series(&format!(
+                "convert_pool_size{{pool=\"retire-metric\",bound=\"{b}\"}}"
+            ))
+        };
+        assert_eq!((bound("min"), bound("max")), (Some(0.0), Some(2.0)));
+        drop(hold(&pool, 2).await);
+        assert_eq!(bound("target"), Some(2.0));
+        until(Duration::from_secs(10), "the pool shrank to 0", || {
+            pool.status().target == 0
+        })
+        .await;
+        let idle = "convert_worker_restarts_total{pool=\"retire-metric\",reason=\"idle\"}";
+        until(
+            Duration::from_secs(5),
+            "two idle retirements counted",
+            || series(idle) == Some(2.0),
+        )
+        .await;
+        assert_eq!(bound("target"), Some(0.0));
+        finish(pool, "retire-metric").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_on_an_empty_pool_starts_a_worker() {
+    within(TEST, "a_lease_on_an_empty_pool_starts_a_worker", async {
+        let pool = ready(idling("empty-lease", 0, 2, 200)).await;
+        for adm in [Admission::Queue, Admission::Continue] {
+            until(Duration::from_secs(10), "the pool shrank to 0", || {
+                let s = pool.status();
+                s.target == 0 && s.idle + s.busy + s.starting == 0
+            })
+            .await;
+            let before = pool.status();
+            assert!(before.ready_once && !before.backoff, "{before:?}");
+            let started = Instant::now();
+            let mut lease = pool.lease(after(3000), adm).await.unwrap();
+            assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(lease.spawned_on_path().is_some(), "{adm:?}: no cold start");
+            lease.call(Op::Ping, after(5000)).await.unwrap();
+            assert_eq!(pool.status().target, 1);
+        }
+        finish(pool, "empty-lease").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_start_at_zero_is_unavailable_then_recovers() {
+    within(
+        TEST,
+        "a_failed_start_at_zero_is_unavailable_then_recovers",
+        async {
+            let refuse = Arc::new(AtomicBool::new(false));
+            let hook_refuse = Arc::clone(&refuse);
+            let _hook = convertd::engines::pool::set_start_refusal_hook("fail-zero", move || {
+                hook_refuse.load(Ordering::Acquire)
+            });
+            let pool = ready(idling("fail-zero", 0, 1, 200)).await;
+            until(Duration::from_secs(10), "the pool shrank to 0", || {
+                pool.status().target == 0
+            })
+            .await;
+            refuse.store(true, Ordering::Release);
+            let err = pool.lease(after(5000), Admission::Queue).await.unwrap_err();
+            assert_eq!(err, LeaseError::Unavailable);
+            let status = pool.status();
+            assert!(status.backoff && status.target == 1, "{status:?}");
+            // New leases fail at once while the pool is down.
+            let started = Instant::now();
+            let err = pool.lease(after(5000), Admission::Queue).await.unwrap_err();
+            assert_eq!(err, LeaseError::Unavailable);
+            assert!(started.elapsed() < Duration::from_millis(50));
+            // The target stayed at 1, so the manager tries again after the
+            // back-off, with no lease asking.
+            refuse.store(false, Ordering::Release);
+            until(Duration::from_secs(5), "the pool recovered", || {
+                let s = pool.status();
+                !s.backoff && s.idle == 1
+            })
+            .await;
+            let lease = pool.lease(after(1000), Admission::Queue).await.unwrap();
+            drop(lease);
+            finish(pool, "fail-zero").await;
+        },
+    )
+    .await;
+}
+
+/// The `reason` of each `worker recycled` line of the pool named `pool`.
+fn recycled_reasons(logs: &Mutex<Vec<u8>>, pool: &str) -> Vec<String> {
+    let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["message"] == "worker recycled" && v["pool"] == pool)
+        .map(|v| v["reason"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untouched_idle_worker_does_not_age() {
+    within(TEST, "an_untouched_idle_worker_does_not_age", async {
+        let mut spec = scaled("age-untouched", 1, 2);
+        spec.max_age = Duration::from_millis(300);
+        spec.age_check = Duration::from_millis(50);
+        let pool = ready(spec).await;
+        let pid = pool.try_lease().unwrap().pid().unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let lease = pool.try_lease().expect("no idle worker");
+        assert_eq!(lease.pid(), Some(pid), "the untouched worker was replaced");
+        drop(lease);
+        finish(pool, "age-untouched").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_used_worker_ages_from_its_first_call() {
+    within(TEST, "a_used_worker_ages_from_its_first_call", async {
+        let logs = captured_logs();
+        let mut spec = scaled("age-used", 1, 2);
+        spec.max_age = Duration::from_millis(300);
+        spec.age_check = Duration::from_millis(50);
+        let pool = ready(spec).await;
+        // Both at once: one after the other would take the same worker.
+        let mut leases = hold(&pool, 2).await;
+        for lease in &mut leases {
+            lease.call(Op::Ping, after(5000)).await.unwrap();
+        }
+        let pids: Vec<u32> = leases.iter().map(|l| l.pid().unwrap()).collect();
+        drop(leases);
+        for pid in pids {
+            assert!(
+                wait_gone(pid, Duration::from_secs(10)).await,
+                "the used worker {pid} did not age"
+            );
+        }
+        let reasons = recycled_reasons(&logs, "age-used");
+        assert!(
+            reasons.len() >= 2 && reasons.iter().all(|r| r == "age"),
+            "{reasons:?}"
+        );
+        finish(pool, "age-used").await;
+    })
+    .await;
+}
+
+type Shared<T> = Arc<Mutex<Option<T>>>;
+
+/// Spins (on the manager's thread, inside a hook) until `cond` holds, for
+/// up to 2 s.
+fn spin_until(cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !cond() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A `Queue` lease on a task that pings its worker and gives back the
+/// worker's generation. The task is spawned from another thread: spawned
+/// from a hook, it would sit in the LIFO slot of the manager's worker
+/// thread, which the hook blocks and no other worker steals from.
+fn lease_on_task(
+    pool: &Pool,
+    handle: &tokio::runtime::Handle,
+) -> tokio::task::JoinHandle<Result<u32, LeaseError>> {
+    let (pool, handle) = (pool.clone(), handle.clone());
+    std::thread::spawn(move || handle.spawn(lease_and_ping(pool)))
+        .join()
+        .unwrap()
+}
+
+async fn lease_and_ping(pool: Pool) -> Result<u32, LeaseError> {
+    {
+        let mut lease = pool.lease(after(3000), Admission::Queue).await?;
+        lease
+            .call(Op::Ping, after(5000))
+            .await
+            .map_err(|_| LeaseError::Unavailable)?;
+        Ok(lease.worker_ref().unwrap().generation)
+    }
+}
+
+/// A grow while a replacement is placed beside its leased incumbent. The
+/// replacement's place_ready hook starts a lease that waits, so the pool
+/// grows while the hand-off is under way. The processes never pass the
+/// target + 1, the waiter and the next lease get workers, and the
+/// incumbent goes once it is returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grow_during_a_replacement_keeps_one_overlap() {
+    within(
+        TEST,
+        "a_grow_during_a_replacement_keeps_one_overlap",
+        async {
+            let name = "race-grow";
+            let shared: Shared<Pool> = Arc::default();
+            let waiter: Shared<tokio::task::JoinHandle<Result<u32, LeaseError>>> = Arc::default();
+            let placements = Arc::new(AtomicUsize::new(0));
+            let _hook = {
+                let (shared, waiter, placements) = (
+                    Arc::clone(&shared),
+                    Arc::clone(&waiter),
+                    Arc::clone(&placements),
+                );
+                convertd::engines::pool::set_place_ready_hook(name, move |stage, _| {
+                    use convertd::engines::pool::PlaceStage;
+                    // The first placement is the boot worker, the second the
+                    // replacement.
+                    if stage != PlaceStage::BeforeLock
+                        || placements.fetch_add(1, Ordering::AcqRel) != 1
+                    {
+                        return;
+                    }
+                    let Some(pool) = shared.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let task = lease_on_task(&pool, &tokio::runtime::Handle::current());
+                    *waiter.lock().unwrap() = Some(task);
+                    spin_until(|| pool.status().waiting >= 1);
+                })
+            };
+            let mut spec = scaled(name, 1, 2);
+            spec.max_jobs = 2;
+            spec.init.test.ready_delay_ms = 100;
+            let pool = ready(spec).await;
+            *shared.lock().unwrap() = Some(pool.clone());
+            let sampler = Sampler::start(&pool);
+            // Two jobs: the incumbent is due, and its replacement starts.
+            let mut lease = pool.lease(after(5000), Admission::Queue).await.unwrap();
+            for _ in 0..2 {
+                lease
+                    .call(test_op(TestOp::Sleep { ms: 0 }), after(5000))
+                    .await
+                    .unwrap();
+            }
+            drop(lease);
+            let incumbent = pool.lease(after(5000), Admission::Queue).await.unwrap();
+            assert_eq!(incumbent.worker_ref().unwrap().generation, 1);
+            let incumbent_pid = incumbent.pid().unwrap();
+            until(Duration::from_secs(5), "the waiter started", || {
+                waiter.lock().unwrap().is_some()
+            })
+            .await;
+            let task = waiter.lock().unwrap().take().unwrap();
+            let generation = within(Duration::from_secs(3), "the waiter got a worker", task)
+                .await
+                .unwrap()
+                .expect("the waiter failed");
+            assert!(generation >= 2, "{generation}");
+            drop(incumbent);
+            assert!(
+                wait_gone(incumbent_pid, Duration::from_secs(5)).await,
+                "the incumbent stayed"
+            );
+            let next = pool.lease(after(3000), Admission::Queue).await;
+            assert!(next.is_ok(), "{next:?}");
+            drop(next);
+            let seen = sampler.stop().await;
+            assert_eq!(seen.over_target, 0, "more than one overlap: {seen:?}");
+            assert!(seen.most_members <= 3, "{seen:?}");
+            assert_eq!(pool.status().target, 2);
+            finish(pool, name).await;
+        },
+    )
+    .await;
+}
+
+/// A retirement whose chosen worker is leased before it is taken: the
+/// hook takes both idle workers. Nothing is retired and the target stays;
+/// once both return, a later tick retires exactly one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_that_takes_the_retiring_worker_keeps_the_target() {
+    within(
+        TEST,
+        "a_lease_that_takes_the_retiring_worker_keeps_the_target",
+        async {
+            let name = "race-take";
+            let shared: Shared<Pool> = Arc::default();
+            let taken: Arc<Mutex<Vec<convertd::engines::pool::Lease>>> = Arc::default();
+            let fired = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let _hook = {
+                let (shared, taken, fired, done) = (
+                    Arc::clone(&shared),
+                    Arc::clone(&taken),
+                    Arc::clone(&fired),
+                    Arc::clone(&done),
+                );
+                convertd::engines::pool::set_idle_retire_hook(name, move |stage| {
+                    if stage != convertd::engines::pool::RetireStage::BeforeTake
+                        || fired.swap(true, Ordering::AcqRel)
+                    {
+                        return;
+                    }
+                    let Some(pool) = shared.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let mut held = taken.lock().unwrap();
+                    held.extend(pool.try_lease());
+                    held.extend(pool.try_lease());
+                    drop(held);
+                    done.store(true, Ordering::Release);
+                })
+            };
+            let pool = ready(idling(name, 1, 2, 200)).await;
+            *shared.lock().unwrap() = Some(pool.clone());
+            drop(hold(&pool, 2).await);
+            // `fired` is set as the hook starts, `done` once it holds the leases.
+            until(Duration::from_secs(5), "the hook took the workers", || {
+                done.load(Ordering::Acquire)
+            })
+            .await;
+            let leases = std::mem::take(&mut *taken.lock().unwrap());
+            assert_eq!(leases.len(), 2, "the hook did not take both workers");
+            // Several ticks with both leased: nothing goes.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(pool.status().target, 2);
+            assert!(leases.iter().all(|l| !gone(l.pid().unwrap())));
+            drop(leases);
+            until(Duration::from_secs(5), "one worker retired", || {
+                pool.status().target == 1
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let status = pool.status();
+            assert_eq!((status.target, status.idle), (1, 1), "{status:?}");
+            finish(pool, name).await;
+        },
+    )
+    .await;
+}
+
+/// When a lease starts, relative to an idle retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// Before the worker is taken: the lease pops it.
+    BeforeTake,
+    /// After the worker is taken and before its `Vacated` is sent: the
+    /// lease waits, and the manager sees its demand first.
+    Taken,
+    /// After the worker is gone: the manager sees the `Vacated` first.
+    AfterDrop,
+}
+
+/// Races one `Queue` lease against an idle retirement of the pool `spec`
+/// at `when`, while `held` workers stay leased. Returns the lease's worker
+/// generation and what a sampler saw during the race.
+async fn lease_races_a_retirement(spec: PoolSpec, held: usize, when: When) -> (u32, Samples, Pool) {
+    let name = spec.name;
+    let shared: Shared<Pool> = Arc::default();
+    let task: Shared<tokio::task::JoinHandle<Result<u32, LeaseError>>> = Arc::default();
+    let fired = Arc::new(AtomicBool::new(false));
+    let _hook = {
+        let (shared, task, fired) = (Arc::clone(&shared), Arc::clone(&task), Arc::clone(&fired));
+        convertd::engines::pool::set_idle_retire_hook(name, move |stage| {
+            use convertd::engines::pool::RetireStage;
+            let at = match when {
+                When::BeforeTake => RetireStage::BeforeTake,
+                When::Taken | When::AfterDrop => RetireStage::Taken,
+            };
+            if stage != at || fired.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let Some(pool) = shared.lock().unwrap().clone() else {
+                return;
+            };
+            let busy = pool.status().busy;
+            match when {
+                When::BeforeTake => {
+                    *task.lock().unwrap() =
+                        Some(lease_on_task(&pool, &tokio::runtime::Handle::current()));
+                    spin_until(|| pool.status().busy > busy);
+                }
+                When::Taken => {
+                    *task.lock().unwrap() =
+                        Some(lease_on_task(&pool, &tokio::runtime::Handle::current()));
+                    spin_until(|| pool.status().waiting >= 1);
+                }
+                When::AfterDrop => {}
+            }
+        })
+    };
+    let pool = ready(spec).await;
+    *shared.lock().unwrap() = Some(pool.clone());
+    let mut leases = hold(&pool, usize::from(pool.status().target).max(held + 1)).await;
+    leases.truncate(held);
+    let sampler = Sampler::start(&pool);
+    until(Duration::from_secs(5), "the retirement began", || {
+        fired.load(Ordering::Acquire)
+    })
+    .await;
+    if when == When::AfterDrop {
+        // The hook returned and the manager killed the worker right after;
+        // give its Vacated time to be handled before the lease asks.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *task.lock().unwrap() = Some(lease_on_task(&pool, &tokio::runtime::Handle::current()));
+    }
+    // The hook sets `fired` before it stores its lease.
+    until(Duration::from_secs(5), "the racing lease started", || {
+        task.lock().unwrap().is_some()
+    })
+    .await;
+    let lease = task.lock().unwrap().take().unwrap();
+    let generation = within(Duration::from_secs(3), "the racing lease", lease)
+        .await
+        .unwrap()
+        .unwrap_or_else(|err| panic!("{when:?}: the racing lease failed: {err:?}"));
+    let seen = sampler.stop().await;
+    drop(leases);
+    (generation, seen, pool)
+}
+
+/// A lease that waits right after an idle retirement gets a worker within
+/// one start, whether the manager sees its demand before or after the
+/// retired worker's exit, and the processes never pass the target + 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_right_after_a_retirement_gets_a_worker() {
+    within(
+        TEST,
+        "a_lease_right_after_a_retirement_gets_a_worker",
+        async {
+            for (name, when) in [
+                ("race-after-taken", When::Taken),
+                ("race-after-drop", When::AfterDrop),
+            ] {
+                let (generation, seen, pool) =
+                    lease_races_a_retirement(idling(name, 1, 2, 200), 1, when).await;
+                assert!(
+                    generation >= 3,
+                    "{when:?}: an old worker served: {generation}"
+                );
+                assert_eq!(seen.over_target, 0, "{when:?}: {seen:?}");
+                assert_eq!(pool.status().target, 2, "{when:?}");
+                finish(pool, name).await;
+            }
+        },
+    )
+    .await;
+}
+
+/// The last worker of a pool with a minimum of 0 races a lease. The lease
+/// succeeds in every order, never with `Unavailable`, and the pool reads
+/// ready throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_that_races_the_last_retirement_gets_a_worker() {
+    within(
+        TEST,
+        "a_lease_that_races_the_last_retirement_gets_a_worker",
+        async {
+            use convertd::domain::readiness::ReadinessStatus;
+            for (name, when) in [
+                ("race-last-before", When::BeforeTake),
+                ("race-last-taken", When::Taken),
+                ("race-last-drop", When::AfterDrop),
+            ] {
+                let (generation, seen, pool) =
+                    lease_races_a_retirement(idling(name, 0, 1, 200), 0, when).await;
+                let expected = if when == When::BeforeTake { 1 } else { 2 };
+                assert_eq!(generation, expected, "{when:?}");
+                assert_eq!(
+                    seen.readiness,
+                    vec![ReadinessStatus::Ready],
+                    "{when:?}: {seen:?}"
+                );
+                assert_eq!(seen.over_target, 0, "{when:?}: {seen:?}");
+                finish(pool, name).await;
+            }
+        },
+    )
+    .await;
+}
+
+/// A small deterministic generator, so a soak run can be repeated.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// 20 bursts of 8 concurrent leases on a pool of at most 4 workers that
+/// recycles after 2 jobs, so replacements run during the bursts. Each burst
+/// is followed by an idle gap of 100 to 1500 ms: a short gap retires no
+/// worker or a few, a long one retires down to `min`.
+/// A sampler checks the bounds throughout.
+async fn bursts_and_idle_gaps(name: &'static str, min: u16) -> Samples {
+    prometheus();
+    let mut spec = idling(name, min, 4, 200);
+    spec.max_jobs = 2;
+    spec.init.test.ready_delay_ms = 50;
+    let pool = ready(spec).await;
+    let sampler = Sampler::start(&pool);
+    let mut rng = Lcg(u64::from(min) + 7);
+    for _ in 0..20 {
+        let burst: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = pool.clone();
+                let ms = 20 + rng.below(81);
+                tokio::spawn(async move {
+                    let mut lease = pool.lease(after(10_000), Admission::Queue).await?;
+                    lease
+                        .call(test_op(TestOp::Sleep { ms }), after(5000))
+                        .await
+                        .map_err(|_| LeaseError::Unavailable)?;
+                    Ok::<_, LeaseError>(())
+                })
+            })
+            .collect();
+        for lease in burst {
+            let result = within(Duration::from_secs(15), "a burst lease", lease).await;
+            result.unwrap().expect("a burst lease failed");
+        }
+        tokio::time::sleep(Duration::from_millis(100 + rng.below(1401))).await;
+    }
+    let seen = sampler.stop().await;
+    for reason in ["idle", "jobs"] {
+        let line = format!("convert_worker_restarts_total{{pool=\"{name}\",reason=\"{reason}\"}}");
+        assert!(
+            series(&line).unwrap_or(0.0) >= 1.0,
+            "no {reason} restart: {seen:?}"
+        );
+    }
+    eprintln!("{name}: {seen:?}");
+    finish(pool, name).await;
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_bursts_and_idle_gaps_keep_the_pool_in_bounds() {
+    within(
+        Duration::from_secs(90),
+        "slow_bursts_and_idle_gaps_keep_the_pool_in_bounds",
+        async {
+            use convertd::domain::readiness::ReadinessStatus;
+            let seen = bursts_and_idle_gaps("soak-zero", 0).await;
+            assert!(seen.most_members <= 5, "{seen:?}");
+            assert_eq!(seen.over_target, 0, "{seen:?}");
+            assert!(seen.most_target <= 4, "{seen:?}");
+            assert_eq!(
+                seen.fewest_target, 0,
+                "the pool never scaled to zero: {seen:?}"
+            );
+            assert_eq!(seen.readiness, vec![ReadinessStatus::Ready], "{seen:?}");
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_bursts_and_idle_gaps_keep_the_minimum() {
+    within(
+        Duration::from_secs(90),
+        "slow_bursts_and_idle_gaps_keep_the_minimum",
+        async {
+            use convertd::domain::readiness::ReadinessStatus;
+            let seen = bursts_and_idle_gaps("soak-one", 1).await;
+            assert!(seen.most_members <= 5, "{seen:?}");
+            assert_eq!(seen.over_target, 0, "{seen:?}");
+            assert_eq!((seen.fewest_target, seen.most_target), (1, 4), "{seen:?}");
+            assert!(
+                seen.fewest_live >= 1,
+                "the pool fell below its minimum: {seen:?}"
+            );
+            assert_eq!(seen.readiness, vec![ReadinessStatus::Ready], "{seen:?}");
+        },
+    )
+    .await;
+}
+
+/// A lease that holds the last idle worker's permit but has not taken the
+/// worker yet, while a second lease starts to wait. The manager must count
+/// the first lease as busy: the second one gets a new worker within one
+/// start, not after the first lease's job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_between_its_permit_and_its_worker_counts_towards_growth() {
+    within(
+        TEST,
+        "a_lease_between_its_permit_and_its_worker_counts_towards_growth",
+        async {
+            let name = "permit-gap";
+            let shared: Shared<Pool> = Arc::default();
+            let waiter: Shared<tokio::task::JoinHandle<Result<u32, LeaseError>>> = Arc::default();
+            let fired = Arc::new(AtomicBool::new(false));
+            let _hook = {
+                let (shared, waiter, fired) =
+                    (Arc::clone(&shared), Arc::clone(&waiter), Arc::clone(&fired));
+                convertd::engines::pool::set_lease_permit_hook(name, move || {
+                    if fired.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    let Some(pool) = shared.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let task = lease_on_task(&pool, &tokio::runtime::Handle::current());
+                    *waiter.lock().unwrap() = Some(task);
+                    spin_until(|| pool.status().waiting >= 1);
+                    // Give the manager time to handle the waiter's demand
+                    // while this lease still holds only its permit.
+                    spin_until(|| pool.status().target >= 2);
+                })
+            };
+            let mut spec = scaled(name, 1, 2);
+            spec.queue_wait = Duration::from_secs(2);
+            let pool = ready(spec).await;
+            *shared.lock().unwrap() = Some(pool.clone());
+            // Held past the waiter's queue wait.
+            let first = pool.lease(after(5000), Admission::Queue).await.unwrap();
+            assert_eq!(first.worker_ref().unwrap().generation, 1);
+            let task = waiter.lock().unwrap().take().expect("the hook did not run");
+            let generation = within(Duration::from_secs(3), "the waiter", task)
+                .await
+                .unwrap()
+                .expect("the waiter got no worker while a slot was free");
+            assert_eq!(generation, 2);
+            drop(first);
+            finish(pool, name).await;
+        },
+    )
     .await;
 }

@@ -26,6 +26,8 @@ fn spec(dir: &std::path::Path) -> PoolSpec {
             ..Init::default()
         },
         size: 1,
+        min_size: 1,
+        idle_timeout: Duration::from_secs(300),
         max_jobs: 1_000_000,
         max_rss: u64::MAX,
         kill_rss: u64::MAX,

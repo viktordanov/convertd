@@ -173,6 +173,132 @@ impl Drop for QueueLeaveHook {
     }
 }
 
+/// Where the manager is in an idle retirement, for a test hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireStage {
+    /// The idle worker to retire is chosen and the idle lock is released;
+    /// it is not yet taken out of the idle list.
+    BeforeTake,
+    /// The worker is out of the idle list and the target is lower; it is
+    /// not yet killed, and its `Vacated` is not yet sent.
+    Taken,
+}
+
+/// Test hooks for one pool name each, removed when their guard drops.
+#[cfg(feature = "test-hooks")]
+pub struct Hooks<F: ?Sized + 'static>(Mutex<Vec<(&'static str, u64, Arc<F>)>>);
+
+#[cfg(feature = "test-hooks")]
+impl<F: ?Sized + 'static> Hooks<F> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn set(&'static self, pool: &'static str, hook: Arc<F>) -> HookGuard<F> {
+        let id = PLACE_READY_HOOK_IDS.fetch_add(1, Ordering::Relaxed);
+        let mut hooks = lock(&self.0);
+        hooks.retain(|(name, _, _)| *name != pool);
+        hooks.push((pool, id, hook));
+        HookGuard {
+            hooks: self,
+            pool,
+            id,
+        }
+    }
+
+    fn get(&self, pool: &str) -> Option<Arc<F>> {
+        lock(&self.0)
+            .iter()
+            .find(|(name, _, _)| *name == pool)
+            .map(|(_, _, hook)| Arc::clone(hook))
+    }
+}
+
+/// Removes its own hook when dropped, not a later one.
+#[cfg(feature = "test-hooks")]
+#[must_use = "the hook is removed when the guard is dropped"]
+pub struct HookGuard<F: ?Sized + 'static> {
+    hooks: &'static Hooks<F>,
+    pool: &'static str,
+    id: u64,
+}
+
+#[cfg(feature = "test-hooks")]
+impl<F: ?Sized + 'static> Drop for HookGuard<F> {
+    fn drop(&mut self) {
+        lock(&self.hooks.0).retain(|(name, id, _)| !(*name == self.pool && *id == self.id));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+type RetireHook = dyn Fn(RetireStage) + Send + Sync;
+#[cfg(feature = "test-hooks")]
+static RETIRE_HOOKS: Hooks<RetireHook> = Hooks::new();
+
+/// Registers `hook` for the pool named `pool` (test hooks only). The
+/// manager calls it during each idle retirement, at each [`RetireStage`],
+/// without the idle lock held.
+#[cfg(feature = "test-hooks")]
+pub fn set_idle_retire_hook(
+    pool: &'static str,
+    hook: impl Fn(RetireStage) + Send + Sync + 'static,
+) -> HookGuard<RetireHook> {
+    RETIRE_HOOKS.set(pool, Arc::new(hook))
+}
+
+fn retire_hook(_pool: &str, _stage: RetireStage) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = RETIRE_HOOKS.get(_pool) {
+        hook(_stage);
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+type StartHook = dyn Fn() -> bool + Send + Sync;
+#[cfg(feature = "test-hooks")]
+static START_HOOKS: Hooks<StartHook> = Hooks::new();
+
+/// Registers `hook` for the pool named `pool` (test hooks only). Each
+/// worker start calls it before the spawn, and fails when it returns true.
+#[cfg(feature = "test-hooks")]
+pub fn set_start_refusal_hook(
+    pool: &'static str,
+    hook: impl Fn() -> bool + Send + Sync + 'static,
+) -> HookGuard<StartHook> {
+    START_HOOKS.set(pool, Arc::new(hook))
+}
+
+fn start_refused(_pool: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = START_HOOKS.get(_pool) {
+        return hook();
+    }
+    false
+}
+
+#[cfg(feature = "test-hooks")]
+type LeasePermitHook = dyn Fn() + Send + Sync;
+#[cfg(feature = "test-hooks")]
+static LEASE_PERMIT_HOOKS: Hooks<LeasePermitHook> = Hooks::new();
+
+/// Registers `hook` for the pool named `pool` (test hooks only). A lease
+/// calls it once it holds a permit and before it takes its worker from the
+/// idle list.
+#[cfg(feature = "test-hooks")]
+pub fn set_lease_permit_hook(
+    pool: &'static str,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> HookGuard<LeasePermitHook> {
+    LEASE_PERMIT_HOOKS.set(pool, Arc::new(hook))
+}
+
+fn lease_permit_hook(_pool: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = LEASE_PERMIT_HOOKS.get(_pool) {
+        hook();
+    }
+}
+
 fn queue_leave_hook(_pool: &str) {
     #[cfg(feature = "test-hooks")]
     {
@@ -225,14 +351,21 @@ pub struct PoolSpec {
     pub profile_template: Option<PathBuf>,
     pub env: WorkerEnv,
     pub init: ipc::Init,
+    /// The most workers (`OFFICE_WORKERS` / `RENDER_WORKERS`), at least 1.
     pub size: u16,
+    /// The fewest workers the pool keeps: 0 ≤ `min_size` ≤ `size`. At
+    /// `size` the pool never grows or shrinks.
+    pub min_size: u16,
+    /// An idle worker above `min_size` is retired after this long without a
+    /// lease.
+    pub idle_timeout: Duration,
     pub max_jobs: u32,
     pub max_rss: u64,
     /// Kill the worker during a call when its RSS reaches this many bytes
     /// (`WORKER_KILL_RSS_MB`); `u64::MAX` turns the watchdog off.
     pub kill_rss: u64,
     pub max_age: Duration,
-    /// How often idle workers are checked for `max_age`.
+    /// How often idle workers are checked for `max_age` and `idle_timeout`.
     pub age_check: Duration,
     /// `Queue`-mode waiters allowed before `QueueFull`.
     pub queue_capacity: usize,
@@ -293,6 +426,8 @@ pub enum Reason {
     StartFailed,
     /// Killed during a call above `kill_rss` (counted as `rss`).
     RssKill,
+    /// Idle too long above the pool's minimum: retired, not replaced.
+    Idle,
     /// Not a restart: the pool is shutting down.
     Shutdown,
 }
@@ -308,6 +443,7 @@ impl Reason {
             Reason::Cancelled => "cancelled",
             Reason::Error => "error",
             Reason::StartFailed => "start_failed",
+            Reason::Idle => "idle",
             Reason::Shutdown => "shutdown",
         }
     }
@@ -349,10 +485,50 @@ pub fn recycle_decision(
     }
 }
 
+/// How much an untouched worker's RSS may grow over its `Ready` size before
+/// it is replaced for age: this, or a tenth of the `Ready` size if larger.
+pub const AGE_RSS_MARGIN: u64 = 16 << 20;
+
+/// The age that `max_age` is measured against. In a pool that scales, age
+/// counts from the worker's first call: the state that age recycling guards
+/// against grows with work, and a worker that idled untouched for hours
+/// would otherwise be replaced right after its first job. A pool that does
+/// not scale counts from `Ready`.
+pub fn age_of(since_first_call: Option<Duration>, since_ready: Duration, scales: bool) -> Duration {
+    if scales {
+        since_first_call.unwrap_or(Duration::ZERO)
+    } else {
+        since_ready
+    }
+}
+
+/// Whether an idle worker is due for age. In a pool that scales, a worker
+/// that never served a call is due only when it is `max_age` past `Ready`
+/// and its RSS (`rss_now`, `None` when unreadable) grew by more than
+/// [`AGE_RSS_MARGIN`] or a tenth over `ready_rss`.
+pub fn age_due(
+    since_first_call: Option<Duration>,
+    since_ready: Duration,
+    rss_now: Option<u64>,
+    ready_rss: u64,
+    max_age: Duration,
+    scales: bool,
+) -> bool {
+    if scales && since_first_call.is_none() {
+        let margin = AGE_RSS_MARGIN.max(ready_rss / 10);
+        since_ready >= max_age && rss_now.is_some_and(|rss| rss > ready_rss.saturating_add(margin))
+    } else {
+        age_of(since_first_call, since_ready, scales) >= max_age
+    }
+}
+
 /// A snapshot of the pool for readiness and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolStatus {
+    /// The workers the pool keeps now, between `min` and its size.
     pub target: u16,
+    /// The pool's minimum: at 0 it may have no worker and still be ready.
+    pub min: u16,
     /// `Ready` workers not leased.
     pub idle: usize,
     /// Leased workers.
@@ -446,6 +622,9 @@ enum Event {
         generation: u32,
     },
     Replace,
+    /// A lease waits for a worker: the pool may grow. Sent only by a pool
+    /// whose minimum is below its maximum.
+    Demand,
     Shutdown,
 }
 
@@ -459,6 +638,12 @@ struct Worker {
     child: ChildHandle,
     conn: Conn,
     ready_at: Instant,
+    /// Since when it waits in the idle list: its `Ready`, then each return.
+    idle_since: Instant,
+    /// The start of its first call, if it has served one.
+    first_call_at: Option<Instant>,
+    /// The RSS it reported in `Ready`. `rss` follows each reply.
+    ready_rss: u64,
     spawn: Duration,
     bind: Duration,
     jobs: u32,
@@ -474,6 +659,15 @@ struct Worker {
 impl Worker {
     fn id(&self) -> String {
         format!("{}-{}", self.pool, self.slot)
+    }
+
+    /// Its time since its first call and since `Ready`, as [`age_of`] and
+    /// [`age_due`] take them.
+    fn ages(&self) -> (Option<Duration>, Duration) {
+        (
+            self.first_call_at.map(|at| at.elapsed()),
+            self.ready_at.elapsed(),
+        )
     }
 
     fn retiring(&self) -> bool {
@@ -505,6 +699,18 @@ impl Drop for Worker {
                     generation = self.generation,
                     reason = self.reason.as_str(),
                     "worker killed"
+                );
+            }
+            Reason::Idle => {
+                tracing::info!(
+                    pool = self.pool,
+                    worker_id = %self.id(),
+                    generation = self.generation,
+                    reason = self.reason.as_str(),
+                    idle_ms = u64::try_from(self.idle_since.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    jobs = self.jobs,
+                    rss_bytes = self.rss,
+                    "worker retired"
                 );
             }
             Reason::Crash | Reason::StartFailed | Reason::Shutdown => {}
@@ -551,7 +757,8 @@ impl Idle {
     /// True when the caller must add its permit.
     fn release_one(&mut self) -> bool {
         match self.waiting.pop() {
-            Some(worker) => {
+            Some(mut worker) => {
+                worker.idle_since = Instant::now();
                 self.workers.push(worker);
                 true
             }
@@ -582,6 +789,13 @@ struct PoolInner {
     handles: Handles,
     /// Highest slot number ever used, for clean-up.
     max_slot: AtomicU32,
+    /// The workers the pool keeps now, between `min_size` and `size`.
+    /// Only the manager writes it.
+    target: AtomicUsize,
+    /// Members plus killed workers not yet exited, as the manager last
+    /// counted them (test hooks only).
+    #[cfg(feature = "test-hooks")]
+    members: AtomicUsize,
 }
 
 /// A pool of workers of one role. Cheap to clone.
@@ -607,13 +821,34 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+impl PoolSpec {
+    /// Whether the pool grows and shrinks: its minimum is below its maximum.
+    pub fn scales(&self) -> bool {
+        self.min_size < self.size
+    }
+
+    /// The target at start: the minimum, but at least one worker, whose
+    /// `Ready` proves that the engine starts.
+    fn boot_target(&self) -> usize {
+        usize::from(self.min_size.clamp(1, self.size.max(1)))
+    }
+}
+
 impl Pool {
     /// Starts the pool: removes this pool's stale slot directories, then
-    /// spawns every slot in the background. Returns at once. Must run
-    /// inside a tokio runtime.
+    /// spawns the boot workers in the background (the minimum, at least
+    /// one). Returns at once. Must run inside a tokio runtime.
     pub fn start(spec: PoolSpec, spawner: Spawner) -> Pool {
         remove_stale_slots(&spec);
         let (events, rx) = mpsc::unbounded_channel();
+        let target = spec.boot_target();
+        for (bound, value) in [
+            ("min", usize::from(spec.min_size)),
+            ("max", usize::from(spec.size)),
+            ("target", target),
+        ] {
+            pool_size_gauge(spec.name, bound).set(value as f64);
+        }
         let inner = Arc::new(PoolInner {
             spec: Arc::new(spec),
             idle: Mutex::new(Idle::default()),
@@ -630,6 +865,9 @@ impl Pool {
             events,
             handles: Arc::default(),
             max_slot: AtomicU32::new(0),
+            target: AtomicUsize::new(target),
+            #[cfg(feature = "test-hooks")]
+            members: AtomicUsize::new(0),
         });
         let manager = Manager {
             pool: Arc::downgrade(&inner),
@@ -640,6 +878,7 @@ impl Pool {
             next_generation: 1,
             failures: 0,
             backoff_until: None,
+            target,
         };
         tokio::spawn(manager.run(rx));
         Pool { inner, spawner }
@@ -673,6 +912,7 @@ impl Pool {
                 }
             };
             permit.forget();
+            lease_permit_hook(inner.spec.name);
             let worker = {
                 let mut idle = lock(&inner.idle);
                 let worker = idle.workers.pop();
@@ -737,6 +977,11 @@ impl Pool {
             Admission::Continue => deadline,
         };
         let _waiting = WaitingGuard::new(inner);
+        // After the guard, so the manager reads a waiting count that
+        // includes this lease.
+        if inner.spec.scales() {
+            let _ = inner.events.send(Event::Demand);
+        }
         let limit_at = tokio::time::Instant::from_std(limit);
         loop {
             let unavailable = inner.unavailable.notified();
@@ -806,7 +1051,8 @@ impl Pool {
             (idle.leasable(), idle.busy)
         };
         PoolStatus {
-            target: inner.spec.size,
+            target: u16::try_from(inner.target.load(Ordering::Acquire)).unwrap_or(u16::MAX),
+            min: inner.spec.min_size,
             idle,
             busy,
             starting: inner.starting.load(Ordering::Acquire),
@@ -815,6 +1061,14 @@ impl Pool {
             backoff: inner.backoff.load(Ordering::Acquire),
             draining: inner.draining.load(Ordering::Acquire),
         }
+    }
+
+    /// Members plus killed workers whose exit is not yet seen, as the
+    /// manager counted them after its last step: the processes that hold
+    /// memory (test hooks only).
+    #[cfg(feature = "test-hooks")]
+    pub fn members(&self) -> usize {
+        self.inner.members.load(Ordering::Acquire)
     }
 
     /// Waits until at least `n` workers are idle, or `timeout` passes.
@@ -970,7 +1224,8 @@ impl PoolInner {
 
     /// Returns a leased worker to the idle list, unless it was retired
     /// while it was out.
-    fn give_back(&self, worker: Worker) {
+    fn give_back(&self, mut worker: Worker) {
+        worker.idle_since = Instant::now();
         let mut release = false;
         let retire = {
             let mut idle = lock(&self.idle);
@@ -1026,6 +1281,7 @@ impl Lease {
         }
         let id = worker.next_id;
         worker.next_id += 1;
+        worker.first_call_at.get_or_insert_with(Instant::now);
         self.in_flight = true;
         let op_name = op.name();
         let request = Request::Call(Call { id, op });
@@ -1233,9 +1489,10 @@ impl Drop for Lease {
             return;
         }
         let spec = &pool.spec;
+        let (since_first_call, since_ready) = worker.ages();
         match recycle_decision(
             worker.jobs,
-            worker.ready_at.elapsed(),
+            age_of(since_first_call, since_ready, spec.scales()),
             worker.rss,
             self.recycle_after,
             spec.max_jobs,
@@ -1289,25 +1546,47 @@ struct Manager {
     spawner: Spawner,
     members: BTreeMap<u16, Member>,
     /// Killed workers whose exit is not yet seen. They still hold their
-    /// memory, so they count against the one member above the size.
+    /// memory, so they count against the one member above the target.
     exiting: Vec<ChildHandle>,
     next_generation: u32,
     failures: u32,
     backoff_until: Option<tokio::time::Instant>,
+    /// The workers the pool keeps now: `min_size` ≤ `target` ≤ `size`. It
+    /// takes the place of `size` in `reconcile` and in the free-slot test
+    /// of `place_ready`.
+    target: usize,
+}
+
+/// `convert_pool_size{pool,bound}`: the pool's `min`, `max` and current
+/// `target`.
+fn pool_size_gauge(pool: &'static str, bound: &'static str) -> metrics::Gauge {
+    metrics::gauge!("convert_pool_size", "pool" => pool, "bound" => bound)
 }
 
 impl Manager {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Event>) {
         self.reconcile();
+        if let Some(pool) = self.pool.upgrade() {
+            self.publish(&pool);
+        }
         let mut age_tick = tokio::time::interval(self.spec.age_check);
         age_tick.tick().await;
         loop {
             let backoff = self.backoff_until;
             let event = tokio::select! {
-                event = rx.recv() => event,
+                event = rx.recv() => match event {
+                    Some(event) => Some(event),
+                    None => break,
+                },
                 _ = age_tick.tick() => {
+                    // Retire first: a worker due for both goes, which is
+                    // cheaper than replacing it.
+                    self.retire_idle();
                     self.check_age();
-                    continue;
+                    // A safety net: a lease that still waits below the
+                    // maximum is seen again on the next tick.
+                    self.reconcile_if_waiting();
+                    None
                 }
                 () = async {
                     match backoff {
@@ -1317,12 +1596,15 @@ impl Manager {
                 } => {
                     self.backoff_until = None;
                     self.reconcile();
-                    continue;
+                    None
                 }
             };
-            let Some(event) = event else { break };
             let Some(pool) = self.pool.upgrade() else {
                 break;
+            };
+            let Some(event) = event else {
+                self.publish(&pool);
+                continue;
             };
             match event {
                 Event::Started {
@@ -1347,7 +1629,7 @@ impl Manager {
                         drop(worker);
                     }
                 }
-                Event::Replace => self.reconcile(),
+                Event::Replace | Event::Demand => self.reconcile(),
                 Event::Shutdown => break,
             }
             self.publish(&pool);
@@ -1356,6 +1638,64 @@ impl Manager {
 
     fn publish(&self, pool: &PoolInner) {
         pool.publish_counts(&lock(&pool.idle));
+        #[cfg(feature = "test-hooks")]
+        {
+            let exiting = self.exiting.iter().filter(|c| !c.has_exited()).count();
+            pool.members
+                .store(self.members.len() + exiting, Ordering::Release);
+        }
+    }
+
+    /// The one place the target changes, so the manager, `status()` and
+    /// the gauge agree.
+    fn set_target(&mut self, pool: &PoolInner, target: usize) {
+        self.target = target;
+        pool.target.store(target, Ordering::Release);
+        pool_size_gauge(self.spec.name, "target").set(target as f64);
+    }
+
+    /// Raises the target to one worker for each lease that holds or waits for
+    /// one, up to the size. Only a waiting lease grows the pool; every new
+    /// worker starts through the loop in `reconcile`, so the overlap rule
+    /// holds.
+    ///
+    /// A lease that took a permit but has not popped its worker yet is in
+    /// neither `busy` nor `waiting`: it shows as an idle worker without a
+    /// permit. Missing it would leave a waiter behind that lease's whole
+    /// job with a slot free. `waiting` is read before the idle lock, so a
+    /// waiter that gets its permit between the two reads is counted twice,
+    /// never zero times. A worker pushed back before its permit is added
+    /// counts too; that overshoot is bounded by the size and retires idle.
+    fn grow(&mut self, pool: &PoolInner) {
+        if !self.spec.scales() {
+            return;
+        }
+        let waiting = pool.waiting.load(Ordering::Acquire);
+        if waiting == 0 {
+            return;
+        }
+        let holding = {
+            let idle = lock(&pool.idle);
+            let unpopped = idle
+                .workers
+                .len()
+                .saturating_sub(pool.permits.available_permits());
+            idle.busy + unpopped
+        };
+        let want = (holding + waiting).min(usize::from(self.spec.size));
+        if want > self.target {
+            self.set_target(pool, want);
+        }
+    }
+
+    fn reconcile_if_waiting(&mut self) {
+        let waits = self
+            .pool
+            .upgrade()
+            .is_some_and(|pool| pool.waiting.load(Ordering::Acquire) > 0);
+        if self.spec.scales() && waits {
+            self.reconcile();
+        }
     }
 
     /// Members that count towards the target: not being replaced.
@@ -1373,14 +1713,18 @@ impl Manager {
         if pool.draining.load(Ordering::Acquire) || self.backoff_until.is_some() {
             return;
         }
-        // At most one member above the size: a worker being replaced and
+        // Every event that may start a worker ends here, so a lease that
+        // starts to wait during a start is not missed.
+        self.grow(&pool);
+        // At most one member above the target: a worker being replaced and
         // its replacement, one pair at a time. Workers due together are thus
         // replaced in turn, and the memory budget holds one overlap per pool.
         // A hole (a worker that died or was killed) is filled at once, since
-        // it leaves the members below the size.
-        let size = usize::from(self.spec.size);
+        // it leaves the members below the target. The target is at most the
+        // size, so the worst case is the same as for a fixed pool.
+        let target = self.target;
         self.exiting.retain(|child| !child.has_exited());
-        while self.standing() < size && self.members.len() + self.exiting.len() <= size {
+        while self.standing() < target && self.members.len() + self.exiting.len() <= target {
             let slot = (0..=u16::MAX)
                 .find(|s| !self.members.contains_key(s))
                 .unwrap_or(u16::MAX);
@@ -1498,7 +1842,7 @@ impl Manager {
     ///   that already holds that permit takes the new worker.
     /// - If it is leased, the new worker waits outside the idle list until
     ///   it leaves (`release_one`): the pool never runs more jobs at once
-    ///   than its size.
+    ///   than its target.
     ///
     /// The retire happens inside the critical section. Before, a lease that
     /// ended between the retire and the lock saw its worker retired with
@@ -1513,8 +1857,11 @@ impl Manager {
             // retired after the replacement is in `waiting` (and releases it).
             // A free lease slot first: after a crash beside a replacement,
             // the new worker fills the hole instead of waiting beside
-            // another leased incumbent, so the pool serves at its size.
-            let vacant = idle.workers.len() + idle.leased.len() < usize::from(self.spec.size);
+            // another leased incumbent, so the pool serves at its target.
+            // The target, not the size: below the size, a test against the
+            // size would always find a free slot, and a replacement would
+            // never retire its incumbent.
+            let vacant = idle.workers.len() + idle.leased.len() < self.target;
             let replaced = self
                 .members
                 .iter()
@@ -1605,19 +1952,102 @@ impl Manager {
         self.reconcile();
     }
 
+    /// Retires one idle worker above the minimum that has been idle for
+    /// `idle_timeout`, while the pool is quiet. The target drops before the
+    /// worker's `Vacated` is handled, so `reconcile` does not start a worker
+    /// for the hole.
+    fn retire_idle(&mut self) {
+        if !self.spec.scales() || self.target <= usize::from(self.spec.min_size) {
+            return;
+        }
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let Some((slot, generation)) = self.idle_victim(&pool) else {
+            return;
+        };
+        retire_hook(self.spec.name, RetireStage::BeforeTake);
+        let idle_timeout = self.spec.idle_timeout;
+        // A lease may have taken it and returned it since: check its idle
+        // time again under the lock.
+        let Some(mut worker) = pool.take_idle(|w| {
+            w.slot == slot && w.generation == generation && w.idle_since.elapsed() >= idle_timeout
+        }) else {
+            return;
+        };
+        self.set_target(&pool, self.target - 1);
+        retire_hook(self.spec.name, RetireStage::Taken);
+        worker.reason = Reason::Idle;
+        drop(worker);
+    }
+
+    /// The idle worker to retire, oldest first, when the pool is quiet: no
+    /// lease waits, nothing starts, is replaced or is exiting, no replacement
+    /// waits beside an incumbent, no back-off and no drain, and every member
+    /// is idle or leased (a discarded worker whose `Vacated` is still queued
+    /// is not). A retirement thus never meets a replacement or a start.
+    fn idle_victim(&mut self, pool: &PoolInner) -> Option<(u16, u32)> {
+        self.exiting.retain(|child| !child.has_exited());
+        let calm = self.backoff_until.is_none()
+            && self.exiting.is_empty()
+            && !pool.draining.load(Ordering::Acquire)
+            && pool.waiting.load(Ordering::Acquire) == 0
+            && self
+                .members
+                .values()
+                .all(|m| m.state == MemberState::Live && m.fate.state() == FATE_NORMAL);
+        if !calm {
+            return None;
+        }
+        let idle = lock(&pool.idle);
+        if !idle.waiting.is_empty() || idle.workers.len() + idle.leased.len() != self.members.len()
+        {
+            return None;
+        }
+        idle.workers
+            .iter()
+            .filter(|w| {
+                w.idle_since.elapsed() >= self.spec.idle_timeout && w.fate.state() == FATE_NORMAL
+            })
+            .min_by_key(|w| w.ready_at)
+            .map(|w| (w.slot, w.generation))
+    }
+
     fn check_age(&mut self) {
         let Some(pool) = self.pool.upgrade() else {
             return;
         };
+        let (max_age, scales) = (self.spec.max_age, self.spec.scales());
         let mut aged = false;
+        // Untouched workers of a pool that scales, past `max_age`: their RSS
+        // is read after the idle lock is released.
+        let mut untouched = Vec::new();
         {
             let idle = lock(&pool.idle);
             for worker in &idle.workers {
-                if worker.ready_at.elapsed() >= self.spec.max_age
+                let (since_first_call, since_ready) = worker.ages();
+                if scales && since_first_call.is_none() {
+                    if since_ready >= max_age && worker.fate.state() == FATE_NORMAL {
+                        untouched.push((
+                            since_ready,
+                            worker.child.pid(),
+                            worker.ready_rss,
+                            Arc::clone(&worker.fate),
+                        ));
+                    }
+                } else if age_of(since_first_call, since_ready, scales) >= max_age
                     && worker.fate.replace(Reason::Age)
                 {
                     aged = true;
                 }
+            }
+        }
+        for (since_ready, pid, ready_rss, fate) in untouched {
+            let rss = crate::worker::sys::rss_of(pid);
+            if age_due(None, since_ready, rss, ready_rss, max_age, true)
+                && fate.replace(Reason::Age)
+            {
+                aged = true;
             }
         }
         if aged {
@@ -1684,6 +2114,12 @@ impl Start {
         if self.shutting_down() {
             return Err((
                 "failed to start the worker: the pool is shutting down".into(),
+                None,
+            ));
+        }
+        if start_refused(spec.name) {
+            return Err((
+                "failed to start the worker: a test hook refused the start".into(),
                 None,
             ));
         }
@@ -1760,13 +2196,17 @@ impl Start {
                 ready.protocol
             )));
         }
+        let ready_at = Instant::now();
         Ok(Worker {
             pool: spec.name,
             slot: self.slot,
             generation: self.generation,
             child,
             conn,
-            ready_at: Instant::now(),
+            ready_at,
+            idle_since: ready_at,
+            first_call_at: None,
+            ready_rss: ready.rss_bytes,
             spawn: spawned_at.elapsed(),
             bind: Duration::from_micros(ready.bind_us),
             jobs: 0,
@@ -1834,6 +2274,38 @@ mod tests {
         assert!(!near_memory_limit(300 * MIB, 1024 * MIB, 2048 * MIB));
         // Both limits off: never memory.
         assert!(!near_memory_limit(64 * 1024 * MIB, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn age_counts_from_the_first_call_only_in_a_pool_that_scales() {
+        let s = Duration::from_secs;
+        assert_eq!(age_of(Some(s(5)), s(100), false), s(100));
+        assert_eq!(age_of(Some(s(5)), s(100), true), s(5));
+        assert_eq!(age_of(None, s(100), true), Duration::ZERO);
+        assert_eq!(age_of(None, s(100), false), s(100));
+    }
+
+    #[test]
+    fn an_untouched_worker_ages_only_when_its_memory_grew() {
+        const MIB: u64 = 1 << 20;
+        let (max, s) = (H, Duration::from_secs);
+        let due = |first, ready, rss, ready_rss, scales| {
+            age_due(first, ready, rss, ready_rss, max, scales)
+        };
+        // A pool that does not scale: age from Ready, RSS ignored.
+        assert!(due(None, H, None, 100 * MIB, false));
+        assert!(!due(None, s(10), None, 100 * MIB, false));
+        // Used: age from the first call.
+        assert!(due(Some(H), H, None, 100 * MIB, true));
+        assert!(!due(Some(s(10)), 2 * H, Some(900 * MIB), 100 * MIB, true));
+        // Untouched: old enough and grown past max(16 MiB, 10 %).
+        assert!(!due(None, H, Some(110 * MIB), 100 * MIB, true));
+        assert!(due(None, H, Some(117 * MIB), 100 * MIB, true));
+        assert!(!due(None, H, Some(1090 * MIB), 1000 * MIB, true));
+        assert!(due(None, H, Some(1101 * MIB), 1000 * MIB, true));
+        // Grown but young, or unreadable: kept.
+        assert!(!due(None, s(10), Some(900 * MIB), 100 * MIB, true));
+        assert!(!due(None, 2 * H, None, 100 * MIB, true));
     }
 
     #[test]
