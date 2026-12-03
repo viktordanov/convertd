@@ -2526,3 +2526,55 @@ async fn slow_bursts_and_idle_gaps_keep_the_minimum() {
     )
     .await;
 }
+
+/// A lease that holds the last idle worker's permit but has not taken the
+/// worker yet, while a second lease starts to wait. The manager must count
+/// the first lease as busy: the second one gets a new worker within one
+/// start, not after the first lease's job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_between_its_permit_and_its_worker_counts_towards_growth() {
+    within(
+        TEST,
+        "a_lease_between_its_permit_and_its_worker_counts_towards_growth",
+        async {
+            let name = "permit-gap";
+            let shared: Shared<Pool> = Arc::default();
+            let waiter: Shared<tokio::task::JoinHandle<Result<u32, LeaseError>>> = Arc::default();
+            let fired = Arc::new(AtomicBool::new(false));
+            let _hook = {
+                let (shared, waiter, fired) =
+                    (Arc::clone(&shared), Arc::clone(&waiter), Arc::clone(&fired));
+                convertd::engines::pool::set_lease_permit_hook(name, move || {
+                    if fired.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    let Some(pool) = shared.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let task = lease_on_task(&pool, &tokio::runtime::Handle::current());
+                    *waiter.lock().unwrap() = Some(task);
+                    spin_until(|| pool.status().waiting >= 1);
+                    // Give the manager time to handle the waiter's demand
+                    // while this lease still holds only its permit.
+                    spin_until(|| pool.status().target >= 2);
+                })
+            };
+            let mut spec = scaled(name, 1, 2);
+            spec.queue_wait = Duration::from_secs(2);
+            let pool = ready(spec).await;
+            *shared.lock().unwrap() = Some(pool.clone());
+            // Held past the waiter's queue wait.
+            let first = pool.lease(after(5000), Admission::Queue).await.unwrap();
+            assert_eq!(first.worker_ref().unwrap().generation, 1);
+            let task = waiter.lock().unwrap().take().expect("the hook did not run");
+            let generation = within(Duration::from_secs(3), "the waiter", task)
+                .await
+                .unwrap()
+                .expect("the waiter got no worker while a slot was free");
+            assert_eq!(generation, 2);
+            drop(first);
+            finish(pool, name).await;
+        },
+    )
+    .await;
+}

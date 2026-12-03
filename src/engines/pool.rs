@@ -276,6 +276,29 @@ fn start_refused(_pool: &str) -> bool {
     false
 }
 
+#[cfg(feature = "test-hooks")]
+type LeasePermitHook = dyn Fn() + Send + Sync;
+#[cfg(feature = "test-hooks")]
+static LEASE_PERMIT_HOOKS: Hooks<LeasePermitHook> = Hooks::new();
+
+/// Registers `hook` for the pool named `pool` (test hooks only). A lease
+/// calls it once it holds a permit and before it takes its worker from the
+/// idle list.
+#[cfg(feature = "test-hooks")]
+pub fn set_lease_permit_hook(
+    pool: &'static str,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> HookGuard<LeasePermitHook> {
+    LEASE_PERMIT_HOOKS.set(pool, Arc::new(hook))
+}
+
+fn lease_permit_hook(_pool: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = LEASE_PERMIT_HOOKS.get(_pool) {
+        hook();
+    }
+}
+
 fn queue_leave_hook(_pool: &str) {
     #[cfg(feature = "test-hooks")]
     {
@@ -889,6 +912,7 @@ impl Pool {
                 }
             };
             permit.forget();
+            lease_permit_hook(inner.spec.name);
             let worker = {
                 let mut idle = lock(&inner.idle);
                 let worker = idle.workers.pop();
@@ -1559,6 +1583,9 @@ impl Manager {
                     // cheaper than replacing it.
                     self.retire_idle();
                     self.check_age();
+                    // A safety net: a lease that still waits below the
+                    // maximum is seen again on the next tick.
+                    self.reconcile_if_waiting();
                     None
                 }
                 () = async {
@@ -1627,9 +1654,18 @@ impl Manager {
         pool_size_gauge(self.spec.name, "target").set(target as f64);
     }
 
-    /// Raises the target to one worker for each busy and each waiting lease,
-    /// up to the size. Only a waiting lease grows the pool; every new worker
-    /// starts through the loop in `reconcile`, so the overlap rule holds.
+    /// Raises the target to one worker for each lease that holds or waits for
+    /// one, up to the size. Only a waiting lease grows the pool; every new
+    /// worker starts through the loop in `reconcile`, so the overlap rule
+    /// holds.
+    ///
+    /// A lease that took a permit but has not popped its worker yet is in
+    /// neither `busy` nor `waiting`: it shows as an idle worker without a
+    /// permit. Missing it would leave a waiter behind that lease's whole
+    /// job with a slot free. `waiting` is read before the idle lock, so a
+    /// waiter that gets its permit between the two reads is counted twice,
+    /// never zero times. A worker pushed back before its permit is added
+    /// counts too; that overshoot is bounded by the size and retires idle.
     fn grow(&mut self, pool: &PoolInner) {
         if !self.spec.scales() {
             return;
@@ -1638,10 +1674,27 @@ impl Manager {
         if waiting == 0 {
             return;
         }
-        let busy = lock(&pool.idle).busy;
-        let want = (busy + waiting).min(usize::from(self.spec.size));
+        let holding = {
+            let idle = lock(&pool.idle);
+            let unpopped = idle
+                .workers
+                .len()
+                .saturating_sub(pool.permits.available_permits());
+            idle.busy + unpopped
+        };
+        let want = (holding + waiting).min(usize::from(self.spec.size));
         if want > self.target {
             self.set_target(pool, want);
+        }
+    }
+
+    fn reconcile_if_waiting(&mut self) {
+        let waits = self
+            .pool
+            .upgrade()
+            .is_some_and(|pool| pool.waiting.load(Ordering::Acquire) > 0);
+        if self.spec.scales() && waits {
+            self.reconcile();
         }
     }
 
