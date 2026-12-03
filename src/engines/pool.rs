@@ -459,6 +459,43 @@ pub fn recycle_decision(
     }
 }
 
+/// How much an untouched worker's RSS may grow over its `Ready` size before
+/// it is replaced for age: this, or a tenth of the `Ready` size if larger.
+pub const AGE_RSS_MARGIN: u64 = 16 << 20;
+
+/// The age that `max_age` is measured against. In a pool that scales, age
+/// counts from the worker's first call: the state that age recycling guards
+/// against grows with work, and a worker that idled untouched for hours
+/// would otherwise be replaced right after its first job. A pool that does
+/// not scale counts from `Ready`.
+pub fn age_of(since_first_call: Option<Duration>, since_ready: Duration, scales: bool) -> Duration {
+    if scales {
+        since_first_call.unwrap_or(Duration::ZERO)
+    } else {
+        since_ready
+    }
+}
+
+/// Whether an idle worker is due for age. In a pool that scales, a worker
+/// that never served a call is due only when it is `max_age` past `Ready`
+/// and its RSS (`rss_now`, `None` when unreadable) grew by more than
+/// [`AGE_RSS_MARGIN`] or a tenth over `ready_rss`.
+pub fn age_due(
+    since_first_call: Option<Duration>,
+    since_ready: Duration,
+    rss_now: Option<u64>,
+    ready_rss: u64,
+    max_age: Duration,
+    scales: bool,
+) -> bool {
+    if scales && since_first_call.is_none() {
+        let margin = AGE_RSS_MARGIN.max(ready_rss / 10);
+        since_ready >= max_age && rss_now.is_some_and(|rss| rss > ready_rss.saturating_add(margin))
+    } else {
+        age_of(since_first_call, since_ready, scales) >= max_age
+    }
+}
+
 /// A snapshot of the pool for readiness and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolStatus {
@@ -577,6 +614,10 @@ struct Worker {
     ready_at: Instant,
     /// Since when it waits in the idle list: its `Ready`, then each return.
     idle_since: Instant,
+    /// The start of its first call, if it has served one.
+    first_call_at: Option<Instant>,
+    /// The RSS it reported in `Ready`. `rss` follows each reply.
+    ready_rss: u64,
     spawn: Duration,
     bind: Duration,
     jobs: u32,
@@ -592,6 +633,15 @@ struct Worker {
 impl Worker {
     fn id(&self) -> String {
         format!("{}-{}", self.pool, self.slot)
+    }
+
+    /// Its time since its first call and since `Ready`, as [`age_of`] and
+    /// [`age_due`] take them.
+    fn ages(&self) -> (Option<Duration>, Duration) {
+        (
+            self.first_call_at.map(|at| at.elapsed()),
+            self.ready_at.elapsed(),
+        )
     }
 
     fn retiring(&self) -> bool {
@@ -1204,6 +1254,7 @@ impl Lease {
         }
         let id = worker.next_id;
         worker.next_id += 1;
+        worker.first_call_at.get_or_insert_with(Instant::now);
         self.in_flight = true;
         let op_name = op.name();
         let request = Request::Call(Call { id, op });
@@ -1411,9 +1462,10 @@ impl Drop for Lease {
             return;
         }
         let spec = &pool.spec;
+        let (since_first_call, since_ready) = worker.ages();
         match recycle_decision(
             worker.jobs,
-            worker.ready_at.elapsed(),
+            age_of(since_first_call, since_ready, spec.scales()),
             worker.rss,
             self.recycle_after,
             spec.max_jobs,
@@ -1908,15 +1960,37 @@ impl Manager {
         let Some(pool) = self.pool.upgrade() else {
             return;
         };
+        let (max_age, scales) = (self.spec.max_age, self.spec.scales());
         let mut aged = false;
+        // Untouched workers of a pool that scales, past `max_age`: their RSS
+        // is read after the idle lock is released.
+        let mut untouched = Vec::new();
         {
             let idle = lock(&pool.idle);
             for worker in &idle.workers {
-                if worker.ready_at.elapsed() >= self.spec.max_age
+                let (since_first_call, since_ready) = worker.ages();
+                if scales && since_first_call.is_none() {
+                    if since_ready >= max_age && worker.fate.state() == FATE_NORMAL {
+                        untouched.push((
+                            since_ready,
+                            worker.child.pid(),
+                            worker.ready_rss,
+                            Arc::clone(&worker.fate),
+                        ));
+                    }
+                } else if age_of(since_first_call, since_ready, scales) >= max_age
                     && worker.fate.replace(Reason::Age)
                 {
                     aged = true;
                 }
+            }
+        }
+        for (since_ready, pid, ready_rss, fate) in untouched {
+            let rss = crate::worker::sys::rss_of(pid);
+            if age_due(None, since_ready, rss, ready_rss, max_age, true)
+                && fate.replace(Reason::Age)
+            {
+                aged = true;
             }
         }
         if aged {
@@ -2074,6 +2148,8 @@ impl Start {
             conn,
             ready_at,
             idle_since: ready_at,
+            first_call_at: None,
+            ready_rss: ready.rss_bytes,
             spawn: spawned_at.elapsed(),
             bind: Duration::from_micros(ready.bind_us),
             jobs: 0,
@@ -2141,6 +2217,38 @@ mod tests {
         assert!(!near_memory_limit(300 * MIB, 1024 * MIB, 2048 * MIB));
         // Both limits off: never memory.
         assert!(!near_memory_limit(64 * 1024 * MIB, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn age_counts_from_the_first_call_only_in_a_pool_that_scales() {
+        let s = Duration::from_secs;
+        assert_eq!(age_of(Some(s(5)), s(100), false), s(100));
+        assert_eq!(age_of(Some(s(5)), s(100), true), s(5));
+        assert_eq!(age_of(None, s(100), true), Duration::ZERO);
+        assert_eq!(age_of(None, s(100), false), s(100));
+    }
+
+    #[test]
+    fn an_untouched_worker_ages_only_when_its_memory_grew() {
+        const MIB: u64 = 1 << 20;
+        let (max, s) = (H, Duration::from_secs);
+        let due = |first, ready, rss, ready_rss, scales| {
+            age_due(first, ready, rss, ready_rss, max, scales)
+        };
+        // A pool that does not scale: age from Ready, RSS ignored.
+        assert!(due(None, H, None, 100 * MIB, false));
+        assert!(!due(None, s(10), None, 100 * MIB, false));
+        // Used: age from the first call.
+        assert!(due(Some(H), H, None, 100 * MIB, true));
+        assert!(!due(Some(s(10)), 2 * H, Some(900 * MIB), 100 * MIB, true));
+        // Untouched: old enough and grown past max(16 MiB, 10 %).
+        assert!(!due(None, H, Some(110 * MIB), 100 * MIB, true));
+        assert!(due(None, H, Some(117 * MIB), 100 * MIB, true));
+        assert!(!due(None, H, Some(1090 * MIB), 1000 * MIB, true));
+        assert!(due(None, H, Some(1101 * MIB), 1000 * MIB, true));
+        // Grown but young, or unreadable: kept.
+        assert!(!due(None, s(10), Some(900 * MIB), 100 * MIB, true));
+        assert!(!due(None, 2 * H, None, 100 * MIB, true));
     }
 
     #[test]

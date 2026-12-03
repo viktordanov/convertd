@@ -2038,3 +2038,61 @@ async fn a_failed_start_at_zero_is_unavailable_then_recovers() {
     )
     .await;
 }
+
+/// The `reason` of each `worker recycled` line of the pool named `pool`.
+fn recycled_reasons(logs: &Mutex<Vec<u8>>, pool: &str) -> Vec<String> {
+    let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["message"] == "worker recycled" && v["pool"] == pool)
+        .map(|v| v["reason"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untouched_idle_worker_does_not_age() {
+    within(TEST, "an_untouched_idle_worker_does_not_age", async {
+        let mut spec = scaled("age-untouched", 1, 2);
+        spec.max_age = Duration::from_millis(300);
+        spec.age_check = Duration::from_millis(50);
+        let pool = ready(spec).await;
+        let pid = pool.try_lease().unwrap().pid().unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let lease = pool.try_lease().expect("no idle worker");
+        assert_eq!(lease.pid(), Some(pid), "the untouched worker was replaced");
+        drop(lease);
+        finish(pool, "age-untouched").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_used_worker_ages_from_its_first_call() {
+    within(TEST, "a_used_worker_ages_from_its_first_call", async {
+        let logs = captured_logs();
+        let mut spec = scaled("age-used", 1, 2);
+        spec.max_age = Duration::from_millis(300);
+        spec.age_check = Duration::from_millis(50);
+        let pool = ready(spec).await;
+        // Both at once: one after the other would take the same worker.
+        let mut leases = hold(&pool, 2).await;
+        for lease in &mut leases {
+            lease.call(Op::Ping, after(5000)).await.unwrap();
+        }
+        let pids: Vec<u32> = leases.iter().map(|l| l.pid().unwrap()).collect();
+        drop(leases);
+        for pid in pids {
+            assert!(
+                wait_gone(pid, Duration::from_secs(10)).await,
+                "the used worker {pid} did not age"
+            );
+        }
+        let reasons = recycled_reasons(&logs, "age-used");
+        assert!(
+            reasons.len() >= 2 && reasons.iter().all(|r| r == "age"),
+            "{reasons:?}"
+        );
+        finish(pool, "age-used").await;
+    })
+    .await;
+}
