@@ -2233,9 +2233,14 @@ async fn a_lease_that_takes_the_retiring_worker_keeps_the_target() {
             let shared: Shared<Pool> = Arc::default();
             let taken: Arc<Mutex<Vec<convertd::engines::pool::Lease>>> = Arc::default();
             let fired = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
             let _hook = {
-                let (shared, taken, fired) =
-                    (Arc::clone(&shared), Arc::clone(&taken), Arc::clone(&fired));
+                let (shared, taken, fired, done) = (
+                    Arc::clone(&shared),
+                    Arc::clone(&taken),
+                    Arc::clone(&fired),
+                    Arc::clone(&done),
+                );
                 convertd::engines::pool::set_idle_retire_hook(name, move |stage| {
                     if stage != convertd::engines::pool::RetireStage::BeforeTake
                         || fired.swap(true, Ordering::AcqRel)
@@ -2245,16 +2250,19 @@ async fn a_lease_that_takes_the_retiring_worker_keeps_the_target() {
                     let Some(pool) = shared.lock().unwrap().clone() else {
                         return;
                     };
-                    let mut taken = taken.lock().unwrap();
-                    taken.extend(pool.try_lease());
-                    taken.extend(pool.try_lease());
+                    let mut held = taken.lock().unwrap();
+                    held.extend(pool.try_lease());
+                    held.extend(pool.try_lease());
+                    drop(held);
+                    done.store(true, Ordering::Release);
                 })
             };
             let pool = ready(idling(name, 1, 2, 200)).await;
             *shared.lock().unwrap() = Some(pool.clone());
             drop(hold(&pool, 2).await);
-            until(Duration::from_secs(5), "the retirement began", || {
-                fired.load(Ordering::Acquire)
+            // `fired` is set as the hook starts, `done` once it holds the leases.
+            until(Duration::from_secs(5), "the hook took the workers", || {
+                done.load(Ordering::Acquire)
             })
             .await;
             let leases = std::mem::take(&mut *taken.lock().unwrap());
