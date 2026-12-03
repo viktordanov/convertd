@@ -2096,3 +2096,320 @@ async fn a_used_worker_ages_from_its_first_call() {
     })
     .await;
 }
+
+type Shared<T> = Arc<Mutex<Option<T>>>;
+
+/// Spins (on the manager's thread, inside a hook) until `cond` holds, for
+/// up to 2 s.
+fn spin_until(cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !cond() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A `Queue` lease on a task that pings its worker and gives back the
+/// worker's generation. The task is spawned from another thread: spawned
+/// from a hook, it would sit in the LIFO slot of the manager's worker
+/// thread, which the hook blocks and no other worker steals from.
+fn lease_on_task(
+    pool: &Pool,
+    handle: &tokio::runtime::Handle,
+) -> tokio::task::JoinHandle<Result<u32, LeaseError>> {
+    let (pool, handle) = (pool.clone(), handle.clone());
+    std::thread::spawn(move || handle.spawn(lease_and_ping(pool)))
+        .join()
+        .unwrap()
+}
+
+async fn lease_and_ping(pool: Pool) -> Result<u32, LeaseError> {
+    {
+        let mut lease = pool.lease(after(3000), Admission::Queue).await?;
+        lease
+            .call(Op::Ping, after(5000))
+            .await
+            .map_err(|_| LeaseError::Unavailable)?;
+        Ok(lease.worker_ref().unwrap().generation)
+    }
+}
+
+/// A grow while a replacement is placed beside its leased incumbent. The
+/// replacement's place_ready hook starts a lease that waits, so the pool
+/// grows while the hand-off is under way. The processes never pass the
+/// target + 1, the waiter and the next lease get workers, and the
+/// incumbent goes once it is returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grow_during_a_replacement_keeps_one_overlap() {
+    within(
+        TEST,
+        "a_grow_during_a_replacement_keeps_one_overlap",
+        async {
+            let name = "race-grow";
+            let shared: Shared<Pool> = Arc::default();
+            let waiter: Shared<tokio::task::JoinHandle<Result<u32, LeaseError>>> = Arc::default();
+            let placements = Arc::new(AtomicUsize::new(0));
+            let _hook = {
+                let (shared, waiter, placements) = (
+                    Arc::clone(&shared),
+                    Arc::clone(&waiter),
+                    Arc::clone(&placements),
+                );
+                convertd::engines::pool::set_place_ready_hook(name, move |stage, _| {
+                    use convertd::engines::pool::PlaceStage;
+                    // The first placement is the boot worker, the second the
+                    // replacement.
+                    if stage != PlaceStage::BeforeLock
+                        || placements.fetch_add(1, Ordering::AcqRel) != 1
+                    {
+                        return;
+                    }
+                    let Some(pool) = shared.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let task = lease_on_task(&pool, &tokio::runtime::Handle::current());
+                    *waiter.lock().unwrap() = Some(task);
+                    spin_until(|| pool.status().waiting >= 1);
+                })
+            };
+            let mut spec = scaled(name, 1, 2);
+            spec.max_jobs = 2;
+            spec.init.test.ready_delay_ms = 100;
+            let pool = ready(spec).await;
+            *shared.lock().unwrap() = Some(pool.clone());
+            let sampler = Sampler::start(&pool);
+            // Two jobs: the incumbent is due, and its replacement starts.
+            let mut lease = pool.lease(after(5000), Admission::Queue).await.unwrap();
+            for _ in 0..2 {
+                lease
+                    .call(test_op(TestOp::Sleep { ms: 0 }), after(5000))
+                    .await
+                    .unwrap();
+            }
+            drop(lease);
+            let incumbent = pool.lease(after(5000), Admission::Queue).await.unwrap();
+            assert_eq!(incumbent.worker_ref().unwrap().generation, 1);
+            let incumbent_pid = incumbent.pid().unwrap();
+            until(Duration::from_secs(5), "the waiter started", || {
+                waiter.lock().unwrap().is_some()
+            })
+            .await;
+            let task = waiter.lock().unwrap().take().unwrap();
+            let generation = within(Duration::from_secs(3), "the waiter got a worker", task)
+                .await
+                .unwrap()
+                .expect("the waiter failed");
+            assert!(generation >= 2, "{generation}");
+            drop(incumbent);
+            assert!(
+                wait_gone(incumbent_pid, Duration::from_secs(5)).await,
+                "the incumbent stayed"
+            );
+            let next = pool.lease(after(3000), Admission::Queue).await;
+            assert!(next.is_ok(), "{next:?}");
+            drop(next);
+            let seen = sampler.stop().await;
+            assert_eq!(seen.over_target, 0, "more than one overlap: {seen:?}");
+            assert!(seen.most_members <= 3, "{seen:?}");
+            assert_eq!(pool.status().target, 2);
+            finish(pool, name).await;
+        },
+    )
+    .await;
+}
+
+/// A retirement whose chosen worker is leased before it is taken: the
+/// hook takes both idle workers. Nothing is retired and the target stays;
+/// once both return, a later tick retires exactly one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_that_takes_the_retiring_worker_keeps_the_target() {
+    within(
+        TEST,
+        "a_lease_that_takes_the_retiring_worker_keeps_the_target",
+        async {
+            let name = "race-take";
+            let shared: Shared<Pool> = Arc::default();
+            let taken: Arc<Mutex<Vec<convertd::engines::pool::Lease>>> = Arc::default();
+            let fired = Arc::new(AtomicBool::new(false));
+            let _hook = {
+                let (shared, taken, fired) =
+                    (Arc::clone(&shared), Arc::clone(&taken), Arc::clone(&fired));
+                convertd::engines::pool::set_idle_retire_hook(name, move |stage| {
+                    if stage != convertd::engines::pool::RetireStage::BeforeTake
+                        || fired.swap(true, Ordering::AcqRel)
+                    {
+                        return;
+                    }
+                    let Some(pool) = shared.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let mut taken = taken.lock().unwrap();
+                    taken.extend(pool.try_lease());
+                    taken.extend(pool.try_lease());
+                })
+            };
+            let pool = ready(idling(name, 1, 2, 200)).await;
+            *shared.lock().unwrap() = Some(pool.clone());
+            drop(hold(&pool, 2).await);
+            until(Duration::from_secs(5), "the retirement began", || {
+                fired.load(Ordering::Acquire)
+            })
+            .await;
+            let leases = std::mem::take(&mut *taken.lock().unwrap());
+            assert_eq!(leases.len(), 2, "the hook did not take both workers");
+            // Several ticks with both leased: nothing goes.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(pool.status().target, 2);
+            assert!(leases.iter().all(|l| !gone(l.pid().unwrap())));
+            drop(leases);
+            until(Duration::from_secs(5), "one worker retired", || {
+                pool.status().target == 1
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let status = pool.status();
+            assert_eq!((status.target, status.idle), (1, 1), "{status:?}");
+            finish(pool, name).await;
+        },
+    )
+    .await;
+}
+
+/// When a lease starts, relative to an idle retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// Before the worker is taken: the lease pops it.
+    BeforeTake,
+    /// After the worker is taken and before its `Vacated` is sent: the
+    /// lease waits, and the manager sees its demand first.
+    Taken,
+    /// After the worker is gone: the manager sees the `Vacated` first.
+    AfterDrop,
+}
+
+/// Races one `Queue` lease against an idle retirement of the pool `spec`
+/// at `when`, while `held` workers stay leased. Returns the lease's worker
+/// generation and what a sampler saw during the race.
+async fn lease_races_a_retirement(spec: PoolSpec, held: usize, when: When) -> (u32, Samples, Pool) {
+    let name = spec.name;
+    let shared: Shared<Pool> = Arc::default();
+    let task: Shared<tokio::task::JoinHandle<Result<u32, LeaseError>>> = Arc::default();
+    let fired = Arc::new(AtomicBool::new(false));
+    let _hook = {
+        let (shared, task, fired) = (Arc::clone(&shared), Arc::clone(&task), Arc::clone(&fired));
+        convertd::engines::pool::set_idle_retire_hook(name, move |stage| {
+            use convertd::engines::pool::RetireStage;
+            let at = match when {
+                When::BeforeTake => RetireStage::BeforeTake,
+                When::Taken | When::AfterDrop => RetireStage::Taken,
+            };
+            if stage != at || fired.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let Some(pool) = shared.lock().unwrap().clone() else {
+                return;
+            };
+            let busy = pool.status().busy;
+            match when {
+                When::BeforeTake => {
+                    *task.lock().unwrap() =
+                        Some(lease_on_task(&pool, &tokio::runtime::Handle::current()));
+                    spin_until(|| pool.status().busy > busy);
+                }
+                When::Taken => {
+                    *task.lock().unwrap() =
+                        Some(lease_on_task(&pool, &tokio::runtime::Handle::current()));
+                    spin_until(|| pool.status().waiting >= 1);
+                }
+                When::AfterDrop => {}
+            }
+        })
+    };
+    let pool = ready(spec).await;
+    *shared.lock().unwrap() = Some(pool.clone());
+    let mut leases = hold(&pool, usize::from(pool.status().target).max(held + 1)).await;
+    leases.truncate(held);
+    let sampler = Sampler::start(&pool);
+    until(Duration::from_secs(5), "the retirement began", || {
+        fired.load(Ordering::Acquire)
+    })
+    .await;
+    if when == When::AfterDrop {
+        // The hook returned and the manager killed the worker right after;
+        // give its Vacated time to be handled before the lease asks.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *task.lock().unwrap() = Some(lease_on_task(&pool, &tokio::runtime::Handle::current()));
+    }
+    // The hook sets `fired` before it stores its lease.
+    until(Duration::from_secs(5), "the racing lease started", || {
+        task.lock().unwrap().is_some()
+    })
+    .await;
+    let lease = task.lock().unwrap().take().unwrap();
+    let generation = within(Duration::from_secs(3), "the racing lease", lease)
+        .await
+        .unwrap()
+        .unwrap_or_else(|err| panic!("{when:?}: the racing lease failed: {err:?}"));
+    let seen = sampler.stop().await;
+    drop(leases);
+    (generation, seen, pool)
+}
+
+/// A lease that waits right after an idle retirement gets a worker within
+/// one start, whether the manager sees its demand before or after the
+/// retired worker's exit, and the processes never pass the target + 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_right_after_a_retirement_gets_a_worker() {
+    within(
+        TEST,
+        "a_lease_right_after_a_retirement_gets_a_worker",
+        async {
+            for (name, when) in [
+                ("race-after-taken", When::Taken),
+                ("race-after-drop", When::AfterDrop),
+            ] {
+                let (generation, seen, pool) =
+                    lease_races_a_retirement(idling(name, 1, 2, 200), 1, when).await;
+                assert!(
+                    generation >= 3,
+                    "{when:?}: an old worker served: {generation}"
+                );
+                assert_eq!(seen.over_target, 0, "{when:?}: {seen:?}");
+                assert_eq!(pool.status().target, 2, "{when:?}");
+                finish(pool, name).await;
+            }
+        },
+    )
+    .await;
+}
+
+/// The last worker of a pool with a minimum of 0 races a lease. The lease
+/// succeeds in every order, never with `Unavailable`, and the pool reads
+/// ready throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_that_races_the_last_retirement_gets_a_worker() {
+    within(
+        TEST,
+        "a_lease_that_races_the_last_retirement_gets_a_worker",
+        async {
+            use convertd::domain::readiness::ReadinessStatus;
+            for (name, when) in [
+                ("race-last-before", When::BeforeTake),
+                ("race-last-taken", When::Taken),
+                ("race-last-drop", When::AfterDrop),
+            ] {
+                let (generation, seen, pool) =
+                    lease_races_a_retirement(idling(name, 0, 1, 200), 0, when).await;
+                let expected = if when == When::BeforeTake { 1 } else { 2 };
+                assert_eq!(generation, expected, "{when:?}");
+                assert_eq!(
+                    seen.readiness,
+                    vec![ReadinessStatus::Ready],
+                    "{when:?}: {seen:?}"
+                );
+                assert_eq!(seen.over_target, 0, "{when:?}: {seen:?}");
+                finish(pool, name).await;
+            }
+        },
+    )
+    .await;
+}

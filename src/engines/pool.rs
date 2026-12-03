@@ -179,6 +179,9 @@ pub enum RetireStage {
     /// The idle worker to retire is chosen and the idle lock is released;
     /// it is not yet taken out of the idle list.
     BeforeTake,
+    /// The worker is out of the idle list and the target is lower; it is
+    /// not yet killed, and its `Vacated` is not yet sent.
+    Taken,
 }
 
 /// Test hooks for one pool name each, removed when their guard drops.
@@ -1920,6 +1923,7 @@ impl Manager {
             return;
         };
         self.set_target(&pool, self.target - 1);
+        retire_hook(self.spec.name, RetireStage::Taken);
         worker.reason = Reason::Idle;
         drop(worker);
     }
