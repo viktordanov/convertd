@@ -1642,6 +1642,7 @@ fn scaled(name: &'static str, min: u16, max: u16) -> PoolSpec {
 struct Samples {
     most_starting: usize,
     most_live: usize,
+    fewest_live: usize,
     /// Members plus exiting workers: the processes that hold memory.
     most_members: usize,
     most_target: u16,
@@ -1668,6 +1669,7 @@ impl Sampler {
             tokio::spawn(async move {
                 let mut seen = Samples {
                     fewest_target: u16::MAX,
+                    fewest_live: usize::MAX,
                     ..Samples::default()
                 };
                 while !stop.load(Ordering::Relaxed) {
@@ -1675,6 +1677,7 @@ impl Sampler {
                     let s = pool.status();
                     seen.most_starting = seen.most_starting.max(s.starting);
                     seen.most_live = seen.most_live.max(s.idle + s.busy);
+                    seen.fewest_live = seen.fewest_live.min(s.idle + s.busy);
                     seen.most_members = seen.most_members.max(members);
                     seen.most_target = seen.most_target.max(s.target);
                     seen.fewest_target = seen.fewest_target.min(s.target);
@@ -2409,6 +2412,108 @@ async fn a_lease_that_races_the_last_retirement_gets_a_worker() {
                 assert_eq!(seen.over_target, 0, "{when:?}: {seen:?}");
                 finish(pool, name).await;
             }
+        },
+    )
+    .await;
+}
+
+/// A small deterministic generator, so a soak run can be repeated.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// 20 bursts of 8 concurrent leases on a pool of at most 4 workers that
+/// recycles after 2 jobs, so replacements run during the bursts. Each burst
+/// is followed by an idle gap of 100 to 1500 ms: a short gap retires no
+/// worker or a few, a long one retires down to `min`.
+/// A sampler checks the bounds throughout.
+async fn bursts_and_idle_gaps(name: &'static str, min: u16) -> Samples {
+    prometheus();
+    let mut spec = idling(name, min, 4, 200);
+    spec.max_jobs = 2;
+    spec.init.test.ready_delay_ms = 50;
+    let pool = ready(spec).await;
+    let sampler = Sampler::start(&pool);
+    let mut rng = Lcg(u64::from(min) + 7);
+    for _ in 0..20 {
+        let burst: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = pool.clone();
+                let ms = 20 + rng.below(81);
+                tokio::spawn(async move {
+                    let mut lease = pool.lease(after(10_000), Admission::Queue).await?;
+                    lease
+                        .call(test_op(TestOp::Sleep { ms }), after(5000))
+                        .await
+                        .map_err(|_| LeaseError::Unavailable)?;
+                    Ok::<_, LeaseError>(())
+                })
+            })
+            .collect();
+        for lease in burst {
+            let result = within(Duration::from_secs(15), "a burst lease", lease).await;
+            result.unwrap().expect("a burst lease failed");
+        }
+        tokio::time::sleep(Duration::from_millis(100 + rng.below(1401))).await;
+    }
+    let seen = sampler.stop().await;
+    for reason in ["idle", "jobs"] {
+        let line = format!("convert_worker_restarts_total{{pool=\"{name}\",reason=\"{reason}\"}}");
+        assert!(
+            series(&line).unwrap_or(0.0) >= 1.0,
+            "no {reason} restart: {seen:?}"
+        );
+    }
+    eprintln!("{name}: {seen:?}");
+    finish(pool, name).await;
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_bursts_and_idle_gaps_keep_the_pool_in_bounds() {
+    within(
+        Duration::from_secs(90),
+        "slow_bursts_and_idle_gaps_keep_the_pool_in_bounds",
+        async {
+            use convertd::domain::readiness::ReadinessStatus;
+            let seen = bursts_and_idle_gaps("soak-zero", 0).await;
+            assert!(seen.most_members <= 5, "{seen:?}");
+            assert_eq!(seen.over_target, 0, "{seen:?}");
+            assert!(seen.most_target <= 4, "{seen:?}");
+            assert_eq!(
+                seen.fewest_target, 0,
+                "the pool never scaled to zero: {seen:?}"
+            );
+            assert_eq!(seen.readiness, vec![ReadinessStatus::Ready], "{seen:?}");
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_bursts_and_idle_gaps_keep_the_minimum() {
+    within(
+        Duration::from_secs(90),
+        "slow_bursts_and_idle_gaps_keep_the_minimum",
+        async {
+            use convertd::domain::readiness::ReadinessStatus;
+            let seen = bursts_and_idle_gaps("soak-one", 1).await;
+            assert!(seen.most_members <= 5, "{seen:?}");
+            assert_eq!(seen.over_target, 0, "{seen:?}");
+            assert_eq!((seen.fewest_target, seen.most_target), (1, 4), "{seen:?}");
+            assert!(
+                seen.fewest_live >= 1,
+                "the pool fell below its minimum: {seen:?}"
+            );
+            assert_eq!(seen.readiness, vec![ReadinessStatus::Ready], "{seen:?}");
         },
     )
     .await;

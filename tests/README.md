@@ -128,7 +128,7 @@ A fixture that must get to the office queue is a DOCX with the marker in a store
 | `ci` | Every push to `main` and every pull request | All except `slow_*` | 60 s |
 | `full` | The manual and monthly CI run | All | 2 min |
 
-A test that does more than about 2 s of work, or sleeps past 5 s, has a name that starts with `slow_`. A test that waits on a real deadline, such as the 5 s minimum timeout, can stay in the push run. The `slow_` tests are in `convert_pdf.rs`, `process.rs`, `ops.rs`, `peak_heap.rs`, `upload.rs`, `rss_linux.rs`, `engines_office.rs` and `engines_render.rs`.
+A test that does more than about 2 s of work, or sleeps past 5 s, has a name that starts with `slow_`. A test that waits on a real deadline, such as the 5 s minimum timeout, can stay in the push run. The `slow_` tests are in `convert_pdf.rs`, `process.rs`, `pool.rs`, `ops.rs`, `peak_heap.rs`, `upload.rs`, `rss_linux.rs`, `engines_office.rs` and `engines_render.rs`.
 
 The `ci` profile leaves out these tests with the filter `not test(/^slow_/)`. The filter matches the start of the full test name. An integration test has its function name as its name. A unit test has its module path first, such as `config::tests::`, so the filter does not leave out a unit test named `slow_…`.
 
