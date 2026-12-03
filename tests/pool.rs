@@ -1705,3 +1705,121 @@ async fn a_pool_with_min_zero_boots_one_worker() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_lease_grows_the_pool() {
+    within(TEST, "a_waiting_lease_grows_the_pool", async {
+        let mut spec = scaled("grow", 1, 3);
+        spec.init.test.ready_delay_ms = 100;
+        let pool = ready(spec).await;
+        let held = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        assert_eq!(held.worker_ref().unwrap().generation, 1);
+        let started = Instant::now();
+        let mut grown = pool.lease(after(3000), Admission::Queue).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(grown.worker_ref().unwrap().generation, 2);
+        assert!(
+            grown.spawned_on_path().is_some(),
+            "the start was not on the path"
+        );
+        grown.call(Op::Ping, after(5000)).await.unwrap();
+        assert_eq!(pool.status().target, 2);
+        drop((held, grown));
+        finish(pool, "grow").await;
+    })
+    .await;
+}
+
+/// Samples the most members (processes that hold memory) and the highest
+/// target every 2 ms, until the returned flag is set.
+fn sample_members(
+    pool: &Pool,
+) -> (
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let members = Arc::new(AtomicUsize::new(0));
+    let target = Arc::new(AtomicUsize::new(0));
+    let task = {
+        let (pool, stop, members, target) = (
+            pool.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&members),
+            Arc::clone(&target),
+        );
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                members.fetch_max(pool.members(), Ordering::Relaxed);
+                target.fetch_max(usize::from(pool.status().target), Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    (stop, members, target, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn growth_stops_at_the_maximum() {
+    within(TEST, "growth_stops_at_the_maximum", async {
+        let mut spec = scaled("grow-max", 1, 2);
+        spec.init.test.ready_delay_ms = 50;
+        let pool = ready(spec).await;
+        let (stop, members, target, sampler) = sample_members(&pool);
+        let a = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        let b = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let mut lease = pool.lease(after(10_000), Admission::Queue).await?;
+                    lease
+                        .call(test_op(TestOp::Sleep { ms: 20 }), after(5000))
+                        .await
+                        .map_err(|_| LeaseError::Unavailable)?;
+                    Ok::<_, LeaseError>(lease.worker_ref().unwrap().generation)
+                })
+            })
+            .collect();
+        // Give the waiters time to ask for more than the maximum.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pool.status().waiting, 3);
+        drop((a, b));
+        for waiter in waiters {
+            let generation = waiter.await.unwrap().expect("a waiter got no worker");
+            assert!(generation <= 2, "a third worker served: {generation}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        sampler.await.unwrap();
+        assert_eq!(target.load(Ordering::Relaxed), 2);
+        assert!(
+            members.load(Ordering::Relaxed) <= 2,
+            "members above the maximum"
+        );
+        finish(pool, "grow-max").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_pool_never_grows() {
+    within(TEST, "a_default_pool_never_grows", async {
+        let pool = ready(spec("no-grow", 1)).await;
+        let held = pool.lease(after(5000), Admission::Queue).await.unwrap();
+        let waiter = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.lease(after(5000), Admission::Queue).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let status = pool.status();
+        assert_eq!((status.target, status.starting), (1, 0), "{status:?}");
+        drop(held);
+        let lease = waiter.await.unwrap().unwrap();
+        assert_eq!(lease.worker_ref().unwrap().generation, 1);
+        drop(lease);
+        finish(pool, "no-grow").await;
+    })
+    .await;
+}

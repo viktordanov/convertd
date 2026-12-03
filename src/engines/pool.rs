@@ -453,6 +453,9 @@ enum Event {
         generation: u32,
     },
     Replace,
+    /// A lease waits for a worker: the pool may grow. Sent only by a pool
+    /// whose minimum is below its maximum.
+    Demand,
     Shutdown,
 }
 
@@ -592,6 +595,10 @@ struct PoolInner {
     /// The workers the pool keeps now, between `min_size` and `size`.
     /// Only the manager writes it.
     target: AtomicUsize,
+    /// Members plus killed workers not yet exited, as the manager last
+    /// counted them (test hooks only).
+    #[cfg(feature = "test-hooks")]
+    members: AtomicUsize,
 }
 
 /// A pool of workers of one role. Cheap to clone.
@@ -662,6 +669,8 @@ impl Pool {
             handles: Arc::default(),
             max_slot: AtomicU32::new(0),
             target: AtomicUsize::new(target),
+            #[cfg(feature = "test-hooks")]
+            members: AtomicUsize::new(0),
         });
         let manager = Manager {
             pool: Arc::downgrade(&inner),
@@ -770,6 +779,11 @@ impl Pool {
             Admission::Continue => deadline,
         };
         let _waiting = WaitingGuard::new(inner);
+        // After the guard, so the manager reads a waiting count that
+        // includes this lease.
+        if inner.spec.scales() {
+            let _ = inner.events.send(Event::Demand);
+        }
         let limit_at = tokio::time::Instant::from_std(limit);
         loop {
             let unavailable = inner.unavailable.notified();
@@ -848,6 +862,14 @@ impl Pool {
             backoff: inner.backoff.load(Ordering::Acquire),
             draining: inner.draining.load(Ordering::Acquire),
         }
+    }
+
+    /// Members plus killed workers whose exit is not yet seen, as the
+    /// manager counted them after its last step: the processes that hold
+    /// memory (test hooks only).
+    #[cfg(feature = "test-hooks")]
+    pub fn members(&self) -> usize {
+        self.inner.members.load(Ordering::Acquire)
     }
 
     /// Waits until at least `n` workers are idle, or `timeout` passes.
@@ -1342,15 +1364,21 @@ fn pool_size_gauge(pool: &'static str, bound: &'static str) -> metrics::Gauge {
 impl Manager {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Event>) {
         self.reconcile();
+        if let Some(pool) = self.pool.upgrade() {
+            self.publish(&pool);
+        }
         let mut age_tick = tokio::time::interval(self.spec.age_check);
         age_tick.tick().await;
         loop {
             let backoff = self.backoff_until;
             let event = tokio::select! {
-                event = rx.recv() => event,
+                event = rx.recv() => match event {
+                    Some(event) => Some(event),
+                    None => break,
+                },
                 _ = age_tick.tick() => {
                     self.check_age();
-                    continue;
+                    None
                 }
                 () = async {
                     match backoff {
@@ -1360,12 +1388,15 @@ impl Manager {
                 } => {
                     self.backoff_until = None;
                     self.reconcile();
-                    continue;
+                    None
                 }
             };
-            let Some(event) = event else { break };
             let Some(pool) = self.pool.upgrade() else {
                 break;
+            };
+            let Some(event) = event else {
+                self.publish(&pool);
+                continue;
             };
             match event {
                 Event::Started {
@@ -1390,7 +1421,7 @@ impl Manager {
                         drop(worker);
                     }
                 }
-                Event::Replace => self.reconcile(),
+                Event::Replace | Event::Demand => self.reconcile(),
                 Event::Shutdown => break,
             }
             self.publish(&pool);
@@ -1399,6 +1430,38 @@ impl Manager {
 
     fn publish(&self, pool: &PoolInner) {
         pool.publish_counts(&lock(&pool.idle));
+        #[cfg(feature = "test-hooks")]
+        {
+            let exiting = self.exiting.iter().filter(|c| !c.has_exited()).count();
+            pool.members
+                .store(self.members.len() + exiting, Ordering::Release);
+        }
+    }
+
+    /// The one place the target changes, so the manager, `status()` and
+    /// the gauge agree.
+    fn set_target(&mut self, pool: &PoolInner, target: usize) {
+        self.target = target;
+        pool.target.store(target, Ordering::Release);
+        pool_size_gauge(self.spec.name, "target").set(target as f64);
+    }
+
+    /// Raises the target to one worker for each busy and each waiting lease,
+    /// up to the size. Only a waiting lease grows the pool; every new worker
+    /// starts through the loop in `reconcile`, so the overlap rule holds.
+    fn grow(&mut self, pool: &PoolInner) {
+        if !self.spec.scales() {
+            return;
+        }
+        let waiting = pool.waiting.load(Ordering::Acquire);
+        if waiting == 0 {
+            return;
+        }
+        let busy = lock(&pool.idle).busy;
+        let want = (busy + waiting).min(usize::from(self.spec.size));
+        if want > self.target {
+            self.set_target(pool, want);
+        }
     }
 
     /// Members that count towards the target: not being replaced.
@@ -1416,6 +1479,9 @@ impl Manager {
         if pool.draining.load(Ordering::Acquire) || self.backoff_until.is_some() {
             return;
         }
+        // Every event that may start a worker ends here, so a lease that
+        // starts to wait during a start is not missed.
+        self.grow(&pool);
         // At most one member above the target: a worker being replaced and
         // its replacement, one pair at a time. Workers due together are thus
         // replaced in turn, and the memory budget holds one overlap per pool.
