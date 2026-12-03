@@ -66,6 +66,18 @@ The rule counts private memory: the kill and recycle limits read a worker's `Rss
 
 `/tmp` here is an `emptyDir` on node disk. An `emptyDir` with `medium: Memory`, or a tmpfs, adds its use to the memory limit. Then add `TMP_MAX_BYTES` to the left side.
 
+### Idle scale-down
+
+By default each pool keeps all of its workers. If you set `OFFICE_MIN_WORKERS` or `RENDER_MIN_WORKERS` below the pool's maximum, the pool shrinks towards that minimum when it is idle. A worker that gets no request for `WORKER_IDLE_SECONDS` (default 300) leaves, one worker at a time. A request that must wait for a worker makes the pool start one, up to the maximum. The base sets neither variable, so it keeps 2 + 2 workers.
+
+- **Memory rule**: the rule above stays at the maximum, with `OFFICE_WORKERS` and `RENDER_WORKERS`. A pool that scales never holds more workers than a fixed pool of its maximum.
+- **Minimum of 0**: the pool can retire its last worker. The pod stays ready at zero, because the next request starts a worker. That request waits for the start and the warm-up, and `Server-Timing` shows the time as `spawn`.
+- **Start-up**: each pool still starts one worker at boot, also at a minimum of 0, to prove that its engine runs. The startup probe waits for it.
+- **Render pool**: a render job splits its pages only over the render workers that are up. At a render minimum of 0 or 1, a render after an idle period runs on one worker. Render workers are small, so a render minimum near the maximum costs little memory.
+- **Queue**: only a request that waits makes a pool grow. Thus convertd refuses `QUEUE_CAPACITY=0` when `OFFICE_MIN_WORKERS` is below `OFFICE_WORKERS`.
+
+The freed memory goes back to the node, but the scheduler does not see it. The base sets `requests.memory` equal to `limits.memory`, and the scheduler reserves the full request whether the workers run or not. So with the base, a shrunk pool frees memory only for Burstable pods on the same node. To give scheduling capacity back, lower `requests.memory` towards the memory of the minimum workers. That makes the pod Burstable, and under node memory pressure the kubelet evicts a Burstable pod above its request before a Guaranteed one. Pick the request per cluster. This is not verified on a live cluster.
+
 ### Sizing for 2 CPUs and 4 GiB
 
 The values come from a run of about 300 office documents and PDFs, mostly DOCX and PPTX, with some XLSX and legacy PPT, of up to about 40 MB. It ran in arm64 Docker with 2 CPUs, 3584 MiB, no swap and `/tmp` on disk. It counted `VmRSS`, shared pages included, so the private figures of office workers are about 156 MiB lower. The figures:

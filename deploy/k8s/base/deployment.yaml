@@ -47,6 +47,10 @@ spec:
             - {name: LOG_MODE, value: prod}
             - {name: TMP_DIR, value: /tmp/convert}
             # Explicit: with no CPU limit, "half the cores" would read the node's cores.
+            # These are each pool's maximum. To let an idle pool shrink, add OFFICE_MIN_WORKERS
+            # (or RENDER_MIN_WORKERS) below it, 0 included, and optionally WORKER_IDLE_SECONDS
+            # (default 300). The memory rule below stays at the maximum, and the memory request
+            # stays equal to the limit: deploy/README.md, "Idle scale-down", gives the trade-off.
             - {name: OFFICE_WORKERS, value: "2"}
             - {name: RENDER_WORKERS, value: "2"}
             - {name: TIMEOUT_MAX_SECONDS, value: "210"}
