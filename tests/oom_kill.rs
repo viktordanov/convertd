@@ -51,6 +51,8 @@ async fn a_kernel_oom_kill_is_limit_exceeded_with_no_retry_and_no_strike() {
             ..Init::default()
         },
         size: 1,
+        min_size: 1,
+        idle_timeout: Duration::from_secs(300),
         max_jobs: 1_000,
         // Both RSS rules off: only the cgroup's count can tell memory.
         max_rss: u64::MAX,

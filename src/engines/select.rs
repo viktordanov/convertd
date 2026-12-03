@@ -30,8 +30,20 @@ use crate::worker::Role;
 /// How long a worker may take from spawn to `Ready`, warm-up included.
 pub const START_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How often idle workers are checked for `WORKER_MAX_AGE_SECONDS`.
+/// How often idle workers are checked for `WORKER_MAX_AGE_SECONDS`, and for
+/// `WORKER_IDLE_SECONDS` in a pool whose minimum is below its maximum.
 pub const AGE_CHECK: Duration = Duration::from_secs(30);
+
+/// The idle check of a pool: [`AGE_CHECK`], or more often in a pool that
+/// shrinks, so a worker retires at most half its idle time late. Never
+/// below 1 s.
+pub fn age_check(min: usize, max: usize, idle: Duration) -> Duration {
+    if min < max {
+        AGE_CHECK.min(idle / 2).max(Duration::from_secs(1))
+    } else {
+        AGE_CHECK
+    }
+}
 
 /// The engines that `serve` hands to the HTTP layer.
 pub struct Selected {
@@ -183,7 +195,7 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
     .map(|_| PathBuf::from(crate::engines::pool::CGROUP_MEMORY_EVENTS));
     let spec = |name: &'static str,
                 role: Role,
-                size: usize,
+                (min, size): (usize, usize),
                 queue_capacity: usize,
                 limits: crate::engines::config::PoolLimits| PoolSpec {
         name,
@@ -194,11 +206,13 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
         env: env.clone(),
         init: init.clone(),
         size: u16::try_from(size).unwrap_or(u16::MAX),
+        min_size: u16::try_from(min).unwrap_or(u16::MAX),
+        idle_timeout: engines.worker_idle,
         max_jobs: limits.max_jobs,
         max_rss: limits.max_rss_mb.saturating_mul(1 << 20),
         kill_rss: limits.kill_rss_mb.saturating_mul(1 << 20),
         max_age: engines.worker_max_age,
-        age_check: AGE_CHECK,
+        age_check: age_check(min, size, engines.worker_idle),
         queue_capacity,
         queue_wait: engines.queue_wait,
         start_timeout: START_TIMEOUT,
@@ -208,7 +222,7 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
         spec(
             "office",
             office_role,
-            engines.office_workers,
+            (engines.office_min_workers, engines.office_workers),
             engines.queue_capacity,
             engines.office,
         ),
@@ -218,7 +232,7 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
         spec(
             "render",
             render_role,
-            engines.render_workers,
+            (engines.render_min_workers, engines.render_workers),
             engines.render_workers.saturating_mul(2),
             engines.render,
         ),
@@ -226,7 +240,10 @@ pub async fn start(config: &Config) -> Result<Selected, String> {
     );
     tracing::info!(
         office_workers = engines.office_workers,
+        office_min_workers = engines.office_min_workers,
         render_workers = engines.render_workers,
+        render_min_workers = engines.render_min_workers,
+        worker_idle_seconds = engines.worker_idle.as_secs(),
         office_kill_rss_mb = engines.office.kill_rss_mb,
         render_kill_rss_mb = engines.render.kill_rss_mb,
         level_b,
@@ -280,6 +297,15 @@ mod tests {
             draining,
             ..Raw::default()
         }
+    }
+
+    #[test]
+    fn only_a_pool_that_shrinks_checks_more_often() {
+        let s = Duration::from_secs;
+        assert_eq!(age_check(2, 2, s(1)), AGE_CHECK);
+        assert_eq!(age_check(1, 2, s(300)), AGE_CHECK);
+        assert_eq!(age_check(0, 2, s(30)), s(15));
+        assert_eq!(age_check(0, 2, s(1)), s(1));
     }
 
     #[test]

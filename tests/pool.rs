@@ -46,6 +46,8 @@ fn spec(name: &str, size: u16) -> PoolSpec {
             ..Init::default()
         },
         size,
+        min_size: size,
+        idle_timeout: Duration::from_secs(300),
         max_jobs: 1_000_000,
         max_rss: u64::MAX,
         kill_rss: u64::MAX,

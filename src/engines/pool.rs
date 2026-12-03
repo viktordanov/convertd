@@ -225,14 +225,21 @@ pub struct PoolSpec {
     pub profile_template: Option<PathBuf>,
     pub env: WorkerEnv,
     pub init: ipc::Init,
+    /// The most workers (`OFFICE_WORKERS` / `RENDER_WORKERS`), at least 1.
     pub size: u16,
+    /// The fewest workers the pool keeps: 0 ≤ `min_size` ≤ `size`. At
+    /// `size` the pool never grows or shrinks.
+    pub min_size: u16,
+    /// An idle worker above `min_size` is retired after this long without a
+    /// lease.
+    pub idle_timeout: Duration,
     pub max_jobs: u32,
     pub max_rss: u64,
     /// Kill the worker during a call when its RSS reaches this many bytes
     /// (`WORKER_KILL_RSS_MB`); `u64::MAX` turns the watchdog off.
     pub kill_rss: u64,
     pub max_age: Duration,
-    /// How often idle workers are checked for `max_age`.
+    /// How often idle workers are checked for `max_age` and `idle_timeout`.
     pub age_check: Duration,
     /// `Queue`-mode waiters allowed before `QueueFull`.
     pub queue_capacity: usize,

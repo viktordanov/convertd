@@ -97,6 +97,8 @@ fn spec(dir: &Path, name: &'static str, role: Role, init: Init, size: u16) -> Po
         env: WorkerEnv::from_vars(std::env::vars_os(), Paper::A4),
         init,
         size,
+        min_size: size,
+        idle_timeout: Duration::from_secs(300),
         max_jobs: 1_000,
         max_rss: u64::MAX,
         kill_rss: u64::MAX,
