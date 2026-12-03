@@ -20,13 +20,14 @@ The worker side is in [`src/worker/`](../worker/README.md), and the frames betwe
 3. [Pool and lease](#pool-and-lease)
 4. [Admission queue](#admission-queue)
 5. [Recycling](#recycling)
-6. [Slot directory](#slot-directory)
-7. [Engine adapters](#engine-adapters)
-8. [Selection](#selection)
-9. [Errors](#errors)
-10. [Configuration](#configuration)
-11. [Measurement](#measurement)
-12. [Not built yet](#not-built-yet)
+6. [Scaling](#scaling)
+7. [Slot directory](#slot-directory)
+8. [Engine adapters](#engine-adapters)
+9. [Selection](#selection)
+10. [Errors](#errors)
+11. [Configuration](#configuration)
+12. [Measurement](#measurement)
+13. [Not built yet](#not-built-yet)
 
 ## Concepts
 
@@ -34,6 +35,7 @@ The worker side is in [`src/worker/`](../worker/README.md), and the frames betwe
 - **Pool**: the workers of one role, with the task that replaces them. A **lease** gives one idle worker to one call.
 - **Admission queue**: the bounded wait for a lease. It gives `QueueFull` or `QueueTimeout` when the pool is busy.
 - **Recycling**: the replacement of a worker after a job count, an RSS limit, an age or a suspect engine error.
+- **Scaling**: a pool whose minimum is below its maximum grows when a lease waits, and retires idle workers above its minimum.
 - **Slot directory**: the private folder and environment of one worker process, made new for each process.
 <!-- /memoria:section -->
 
@@ -68,7 +70,7 @@ Known limit: between its `execve` and the call, a new `convertd healthcheck` is 
 <!-- memoria:section id="pool" files="pool.rs conn.rs" -->
 ## Pool and lease
 
-`Pool::start(spec, spawner)` removes the stale slot directories of this pool, starts a manager task, and returns at once. The manager then starts `spec.size` workers in the background. `PoolSpec` holds the role, the program path, the slot root, the worker environment, the `Init` frame and the limits.
+`Pool::start(spec, spawner)` removes the stale slot directories of this pool, starts a manager task, and returns at once. The manager then starts the boot workers in the background: `spec.min_size` workers, but at least one. `PoolSpec` holds the role, the program path, the slot root, the worker environment, the `Init` frame, the limits, and the pool's minimum and maximum (`min_size` and `size`).
 
 A worker start has four steps. The manager makes the slot directory new, spawns `convertd worker <role>`, sends `Init`, and waits for `Ready` within `start_timeout`. A `Fatal` answer, an exit or the timeout is a failed start. After a failed start, the manager waits 0.5 s, then doubles the wait up to 30 s. A `Ready` resets the wait to 0.5 s.
 
@@ -88,7 +90,7 @@ The `Drop` of a `Lease` decides what happens to the worker. If the call future w
 
 A lease also reports where its time went. `queued()` is the wait for a permit, and `leased()` is the whole `lease` call. `spawned_on_path()` gives the spawn and bind times when the worker became ready while this lease waited for it. `worker_ref()` names the pool, the slot, the generation and the job number.
 
-`Pool::status()` returns a `PoolStatus`: the target size, the idle, busy and starting workers, the waiting leases, and the flags `ready_once`, `backoff` and `draining`. Each new worker process gets the next generation number of its pool, starting at 1.
+`Pool::status()` returns a `PoolStatus`: the target (the workers that the pool keeps now), the minimum, the idle, busy and starting workers, the waiting leases, and the flags `ready_once`, `backoff` and `draining`. Each new worker process gets the next generation number of its pool, starting at 1.
 
 `Pool::drain()` makes every new lease `Unavailable` and releases the waiting leases. `Pool::shutdown(grace)` drains, then waits up to `grace` for busy leases to end. Then it kills every worker of the pool, waits for starts that are under way, and removes the slot directories. It removes the slot root too when no other pool has slots in it.
 
@@ -96,12 +98,14 @@ The pool logs these events:
 
 - `worker ready`, with `role`, `pool`, `worker_id`, `pid`, `generation`, `spawn_us`, `bind_us` and `rss_bytes`. `spawn_us` runs from the spawn request to `Ready` and includes `bind_us`. The slot preparation is outside it.
 - `worker recycled`, with the reason `jobs`, `rss`, `age` or `error`, and `worker killed`, with the reason `timeout`, `cancelled` or `rss`. A kill over `kill_rss` also logs `worker over its memory limit` with `rss_bytes` and `kill_rss`.
+- `worker retired`, with the reason `idle`, `idle_ms`, `jobs` and `rss_bytes`: an idle worker above the minimum left without a replacement ([Scaling](#scaling)).
 - `worker start failed`, with `error` and `backoff_ms`. `worker started` is a debug event.
 
-The pool sets four metrics:
+The pool sets five metrics:
 
 - `convert_workers{pool,state}`, for `idle`, `busy` and `starting`. Each lease, each return and each manager event sets it under the idle lock, so the gauges agree with `/readyz`.
-- `convert_worker_restarts_total{pool,reason}`.
+- `convert_worker_restarts_total{pool,reason}`. The reason `idle` counts a retirement without a replacement, not a restart.
+- `convert_pool_size{pool,bound}`, for `min`, `max` and `target`. It is a gauge of its own, so a sum of `convert_workers` stays a worker count.
 - `convert_queue_depth{pool}`.
 - `convert_worker_cpu_seconds{pool,op}`, a histogram of the `cpu_us` of each reply, with buckets from 1 ms to 60 s. `op` is `convert`, `inspect`, `render`, `decrypt`, or `test` with the fake worker. `Ping` is not recorded. A reply with an engine error is recorded, because the worker spent the CPU time. A call that times out, crashes or passes `kill_rss` sends no reply, so it records nothing. The histogram's `_sum` is the series for cores: `sum by (pool) (rate(convert_worker_cpu_seconds_sum[$__rate_interval]))` gives the cores that each pool used for its finished calls. A call adds all of its CPU time when it replies. Thus a worker that is busy on a call longer than the rate window shows as idle during the call, and above one core when the call ends. Thus use a window that is much longer than a typical call, for example 5 m.
 <!-- /memoria:section -->
@@ -116,7 +120,7 @@ A lease waits only when no worker is idle. Then the admission mode sets the limi
 
 A lease takes its place in the queue with one atomic increment and then compares the result with the capacity. Thus leases that arrive together cannot pass the bound together. The fair semaphore gives the workers to waiting leases in the order in which they arrived. `status().waiting` counts the waiting leases of both modes.
 
-While the pool has no live worker and its last start failed, a lease is `Unavailable` at once. The pool also wakes the leases that wait at that moment, and each one returns `Unavailable`.
+While the pool has no live worker and its last start failed, a lease is `Unavailable` at once. The pool also wakes the leases that wait at that moment, and each one returns `Unavailable`. A pool with no live worker and no failed start, such as a pool scaled to zero, makes a lease wait for a start ([Scaling](#scaling)).
 <!-- /memoria:section -->
 
 <!-- memoria:section id="lifecycle" files="pool.rs" -->
@@ -128,13 +132,35 @@ When a lease ends, `recycle_decision` uses the numbers in the worker's last repl
 2. The RSS is at least `max_rss`: kill now, reason `rss`.
 3. `max_jobs` is 1 or less and the worker served a call: kill now, reason `jobs`.
 4. The job count is at least `max_jobs`: replace first, reason `jobs`.
-5. The age since `Ready` is at least `max_age`: replace first, reason `age`.
+5. The age is at least `max_age`: replace first, reason `age`. The age counts from `Ready`, or from the first call in a pool that scales ([Scaling](#scaling)).
 
-**Kill now** kills the worker, and the manager then starts a new one. **Replace first** keeps the old worker leasable while the manager starts its replacement in a free slot. The manager keeps at most one member above the pool's size, so it replaces one worker at a time: workers that are due together, such as two that started together and reach `max_age` together, are replaced in turn. A worker that died or was killed leaves a hole, and the manager fills it at once. A killed process still counts against that one extra member until the reaper sees it exit, because it holds its memory until then. That holds for a child that a failed start killed too. A replacement can take its first lease while the kernel still frees the killed incumbent's memory, for a few milliseconds after the kill. The incumbent is below `max_rss`, because a worker at `max_rss` is killed at once and never waits for a replacement, and the replacement is still at its warm size. So the pair stays within the kill limit plus one warm replacement. Waiting for the exit instead would leave a pool of one empty during the swap. A worker that gets ready while the pool has a free lease slot takes that slot, even when an old worker waits for replacement. So a crash beside a waiting replacement never leaves the pool below its size. When the replacement is `Ready`, the old worker is killed, at once if it is idle or else when its lease ends. The manager retires the old worker and places its replacement under the idle lock, the lock under which a returning lease reads `retiring()`. An idle old worker is swapped for its replacement, which takes its permit. A leased one leaves its replacement in `waiting`, and its returning lease releases it. The pool tracks which workers are leased, so an old worker that is neither idle nor leased is known to be gone (discarded, its exit not yet seen). Its replacement then takes a new permit at once. Thus a pool of one worker is never empty during the swap, not even for an instant.
+**Kill now** kills the worker, and the manager then starts a new one. **Replace first** keeps the old worker leasable while the manager starts its replacement in a free slot. The manager keeps at most one member above the pool's target, so it replaces one worker at a time: workers that are due together, such as two that started together and reach `max_age` together, are replaced in turn. A worker that died or was killed leaves a hole, and the manager fills it at once. A killed process still counts against that one extra member until the reaper sees it exit, because it holds its memory until then. That holds for a child that a failed start killed too. A replacement can take its first lease while the kernel still frees the killed incumbent's memory, for a few milliseconds after the kill. The incumbent is below `max_rss`, because a worker at `max_rss` is killed at once and never waits for a replacement, and the replacement is still at its warm size. So the pair stays within the kill limit plus one warm replacement. Waiting for the exit instead would leave a pool of one empty during the swap. A worker that gets ready while the pool has a free lease slot takes that slot, even when an old worker waits for replacement. So a crash beside a waiting replacement never leaves the pool below its target. When the replacement is `Ready`, the old worker is killed, at once if it is idle or else when its lease ends. The manager retires the old worker and places its replacement under the idle lock, the lock under which a returning lease reads `retiring()`. An idle old worker is swapped for its replacement, which takes its permit. A leased one leaves its replacement in `waiting`, and its returning lease releases it. The pool tracks which workers are leased, so an old worker that is neither idle nor leased is known to be gone (discarded, its exit not yet seen). Its replacement then takes a new permit at once. Thus a pool of one worker is never empty during the swap, not even for an instant.
 
-A replacement that is `Ready` while its old worker is still leased waits outside the idle list, without a permit. It becomes leasable when the old worker leaves. A pool thus never runs more jobs at once than its size. The memory of a swap is one extra idle worker, about 250 MB for LibreOffice after its warm-up, never a second worker at its kill limit. The memory rule for a container is therefore (workers × kill) + one idle replacement per pool + 512 MiB. For the office pool that is about 256 MiB, whatever the number of office workers.
+A replacement that is `Ready` while its old worker is still leased waits outside the idle list, without a permit. It becomes leasable when the old worker leaves. A pool thus never runs more jobs at once than its current target. The memory of a swap is one extra idle worker, about 250 MB for LibreOffice after its warm-up, never a second worker at its kill limit. The memory rule for a container is therefore (workers × kill) + one idle replacement per pool + 512 MiB, where workers is the pool's maximum. For the office pool that is about 256 MiB, whatever the number of office workers.
 
-With `max_jobs` at 1, a process never serves two conversions. A `Ping` and an `Inspect` are not jobs: a render pool inspects before each render, and those calls must not halve its worker's life. `OFFICE_MAX_JOBS` and `RENDER_MAX_JOBS` set each pool's limit and fall back to `WORKER_MAX_JOBS`. Without either variable, the office pool takes 200 jobs and the render pool 50. In the 120-minute [soak test](#soak-test) of 2026-11-26, an office worker lived 20 s at 50 jobs, and its RSS at recycle did not grow with the job count. A soak on 2026-11-27 measured the 200-job default on real documents, with 1 office worker and `OFFICE_MAX_RSS_MB=1024`. On the full set of about 300 documents, the RSS limits ended all 24 office workers before 200 jobs. The median worker served 7 jobs, and none served more than 40. On a lighter subset of 220 documents, 7 workers reached 200 jobs. Their RSS at recycle was 616 to 764 MB and did not grow across generations. On both sets the RSS of a new worker stayed at 240 to 246 MB. Inside one life, the idle RSS rose by about 1 MB per job on the subset and 14 MB per job on the full set. `OFFICE_MAX_RSS_MB` still recycles an office worker that grows. The manager also checks the idle workers for `max_age` every `age_check`.
+With `max_jobs` at 1, a process never serves two conversions. A `Ping` and an `Inspect` are not jobs: a render pool inspects before each render, and those calls must not halve its worker's life. `OFFICE_MAX_JOBS` and `RENDER_MAX_JOBS` set each pool's limit and fall back to `WORKER_MAX_JOBS`. Without either variable, the office pool takes 200 jobs and the render pool 50. In the 120-minute [soak test](#soak-test) of 2026-11-26, an office worker lived 20 s at 50 jobs, and its RSS at recycle did not grow with the job count. A soak on 2026-11-27 measured the 200-job default on real documents, with 1 office worker and `OFFICE_MAX_RSS_MB=1024`. On the full set of about 300 documents, the RSS limits ended all 24 office workers before 200 jobs. The median worker served 7 jobs, and none served more than 40. On a lighter subset of 220 documents, 7 workers reached 200 jobs. Their RSS at recycle was 616 to 764 MB and did not grow across generations. On both sets the RSS of a new worker stayed at 240 to 246 MB. Inside one life, the idle RSS rose by about 1 MB per job on the subset and 14 MB per job on the full set. `OFFICE_MAX_RSS_MB` still recycles an office worker that grows. The manager also checks the idle workers for `max_age` every `age_check`: 30 s, or more often in a pool that scales.
+<!-- /memoria:section -->
+
+<!-- memoria:section id="scaling" files="pool.rs" -->
+## Scaling
+
+A pool whose minimum (`min_size`) is below its maximum (`size`) changes its number of workers with the load. The manager keeps a target between the two and fills the pool to it, in place of a fixed size. By default the minimum equals the maximum, so the pool neither grows nor shrinks, and its workers age from `Ready`.
+
+- **Boot**: the pool starts at its minimum, but with at least one worker. The `Ready` of that worker proves that the engine starts, so a pool with a minimum of 0 can become ready. Then it retires like any other idle worker.
+- **Grow**: a lease that must wait sends `Demand` to the manager. The manager raises the target to one worker for each busy and each waiting lease, up to the maximum. The new workers start in parallel, so each waiting lease waits about one start, and `spawned_on_path()` reports it.
+- **Retire**: on each age tick, the manager retires one worker that is idle for `idle_timeout` or longer, the oldest first, while the target is above the minimum. The worker leaves without a replacement. A minimum of 0 lets the last worker go too.
+- **Quiet**: a retirement happens only when no lease waits, and no worker starts, is replaced or is exiting. No replacement waits beside its incumbent, and the pool is not in back-off or drain. Thus a retirement never meets the replace-first hand-off.
+- **Age**: in a pool that scales, `max_age` counts from the first call of a worker. A worker that never served a call is replaced for age only when its RSS grew by more than 16 MiB, or a tenth, over its `Ready` size.
+
+The target drops before the exit of the retired worker reaches the manager. Otherwise `reconcile` starts a worker for the hole, and the pool retires and starts a worker on each tick. A lease that waits after a retirement raises the target again and gets a worker within one start.
+
+The overlap rule of [recycling](#recycling) uses the target. Members plus killed workers that have not exited stay at most the target + 1, so at most the maximum + 1. The memory rule for the container thus stays at the maximum.
+
+A pool at zero with no failed start is ready, because a lease waits for a start rather than fails ([Selection](#selection)). If that start fails, the pool is in back-off with no live worker. Then the waiting leases and new leases get `Unavailable`, and `/readyz` reads `degraded`. The target stays raised, so the manager tries again after each back-off.
+
+A render job grows the render pool through its first lease. The extra chunk workers of a render come from `try_lease` and never make the pool grow. So a render pool below its maximum splits a job only over the workers that are up. After an idle period at a minimum of 0, one worker renders the whole job.
+
+The tick runs every `age_check`. That is 30 s, or half of `WORKER_IDLE_SECONDS` (at least 1 s) in a pool that scales. A worker thus retires between `WORKER_IDLE_SECONDS` and 1.5 × that time after its last lease, one worker per tick. The tests in `tests/pool.rs` prove the grow, the retirement and their races with the fake worker.
 <!-- /memoria:section -->
 
 <!-- memoria:section id="slot" files="slot.rs" -->
@@ -198,14 +224,14 @@ Poison memory (`poison.rs`) protects the workers from documents that hang or cra
 - **`worker`** (the fake worker, feature `test-hooks`): both pools run `convertd worker test`, behind the same pools, queue and kills.
 - **`fake`** (the fake engine): the in-process fakes, with no pool.
 
-`select::start` removes `$TMP_DIR/workers` once at start. It makes one `ReaperMode::ProcessWide` spawner for both pools, so on Linux the supervisor becomes a child subreaper. The office pool has `OFFICE_WORKERS` workers and a queue of `QUEUE_CAPACITY`. The render pool has `RENDER_WORKERS` workers and a queue of 2 × `RENDER_WORKERS`. A worker has 60 s from spawn to `Ready`.
+`select::start` removes `$TMP_DIR/workers` once at start. It makes one `ReaperMode::ProcessWide` spawner for both pools, so on Linux the supervisor becomes a child subreaper. The office pool has between `OFFICE_MIN_WORKERS` and `OFFICE_WORKERS` workers and a queue of `QUEUE_CAPACITY`. The render pool has between `RENDER_MIN_WORKERS` and `RENDER_WORKERS` workers and a queue of 2 × `RENDER_WORKERS`. A worker has 60 s from spawn to `Ready`.
 
 `PoolReadiness` gives `/readyz` its state from both pools:
 
 - `draining` after `drain`.
-- `ready` when each pool has a `Ready` worker, idle or busy.
+- `ready` when each pool is ready. A pool is ready when it has a `Ready` worker, idle or busy. If a pool has a minimum of 0, was ready once, and its last start did not fail, it is also ready with no worker.
 - `starting` while a pool has never had a `Ready` worker.
-- `degraded` when a pool had a `Ready` worker and has none now.
+- `degraded` when a pool had a `Ready` worker and is not ready now.
 
 `EngineHandle::drain` stops new leases in both pools at once. `main.rs` calls it only after the requests in flight finish, or after `SHUTDOWN_GRACE_SECONDS` runs out. A request that is still running then, and needs one more engine call, gets `Unavailable`, which is 503: for example, the inspect after an office convert. The fake-worker test `slow_sigterm_at_level_b_finishes_office_then_render` in `tests/ops.rs` covers a drain with requests in flight. `EngineHandle::shutdown(grace)` waits up to `grace` for the calls in flight, kills every worker and removes `$TMP_DIR/workers`.
 <!-- /memoria:section -->
@@ -227,7 +253,7 @@ Poison memory (`poison.rs`) protects the workers from documents that hang or cra
 
 `EngineConfig::from_env` parses the engine variables, and `select.rs` builds the two `PoolSpec`s from them. [The configuration table in src/README.md](../README.md#configuration) lists them with their defaults, next to the supervisor's variables.
 
-The worker counts, the job, RSS and age limits, and `WORKER_KILL_RSS_MB` must be at least 1. The defaults give a 14-CPU machine 7 office and 14 render workers. An office worker holds about 250 MB at `Ready`, so a container with little memory needs explicit values. The limits count private memory only: after a few DOCX an office worker had 91 MiB private and 156 MiB of shared library pages (2026-11-27).
+The maximum worker counts, the job, RSS, age and idle limits, and `WORKER_KILL_RSS_MB` must be at least 1. `OFFICE_MIN_WORKERS` and `RENDER_MIN_WORKERS` can be 0 up to their maximum, and default to it. Only a lease that waits makes a pool grow, so `QUEUE_CAPACITY` must be at least 1 when the office minimum is below its maximum. The defaults give a 14-CPU machine 7 office and 14 render workers. An office worker holds about 250 MB at `Ready`, so a container with little memory needs explicit values. The limits count private memory only: after a few DOCX an office worker had 91 MiB private and 156 MiB of shared library pages (2026-11-27).
 
 Each pool can have its own memory limits. `OFFICE_MAX_RSS_MB` and `OFFICE_KILL_RSS_MB` set the office pool's recycle and kill limits, and `RENDER_MAX_RSS_MB` and `RENDER_KILL_RSS_MB` set the render pool's. A variable that is not set takes the shared `WORKER_MAX_RSS_MB` or `WORKER_KILL_RSS_MB`. LibreOffice needs about 10 times the memory of PDFium: in a run of about 300 office documents and PDFs in arm64 Docker with 2 CPUs ([deploy/README.md](../../deploy/README.md#sizing-for-2-cpus-and-4-gib)), office workers needed up to 3281 MiB and render workers stayed under 280 MiB. On a small box, a low render limit leaves the memory to the office pool. The log line `engine pools starting` shows both kill limits.
 <!-- /memoria:section -->
