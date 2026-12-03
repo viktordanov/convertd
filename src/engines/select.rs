@@ -89,9 +89,9 @@ impl EngineHandle {
 /// Readiness over the two pools (the spec's `Readiness`):
 ///
 /// - `draining` after `drain`;
-/// - `ready` when every pool has a live `Ready` worker, idle or busy;
+/// - `ready` when every pool is ready (see [`pool_ready`]);
 /// - `starting` while some pool has never been ready;
-/// - `degraded` when a pool was ready once and has no live worker now.
+/// - `degraded` when a pool was ready once and is not ready now.
 pub struct PoolReadiness {
     office: Pool,
     render: Pool,
@@ -113,11 +113,19 @@ fn pool_status(pool: &Pool) -> (PoolStatus, crate::engines::pool::PoolStatus) {
     (counts, status)
 }
 
+/// Whether one pool can take a lease: it has a live `Ready` worker, idle or
+/// busy, or its minimum is 0 and a lease would wait for a start rather than
+/// fail. That is a pool that has been ready once and whose last start did
+/// not fail, so an engine that cannot start still reads `degraded`.
+pub fn pool_ready(p: &crate::engines::pool::PoolStatus) -> bool {
+    p.idle + p.busy > 0 || (p.min == 0 && p.ready_once && !p.backoff)
+}
+
 /// The readiness of a set of pool states (pure, for tests).
 pub fn readiness_of(pools: &[crate::engines::pool::PoolStatus]) -> ReadinessStatus {
     if pools.iter().any(|p| p.draining) {
         ReadinessStatus::Draining
-    } else if pools.iter().all(|p| p.idle + p.busy > 0) {
+    } else if pools.iter().all(pool_ready) {
         ReadinessStatus::Ready
     } else if pools.iter().any(|p| !p.ready_once) {
         ReadinessStatus::Starting
@@ -291,6 +299,7 @@ mod tests {
     fn pool(idle: usize, busy: usize, ready_once: bool, draining: bool) -> Raw {
         Raw {
             target: 1,
+            min: 1,
             idle,
             busy,
             ready_once,
@@ -319,5 +328,27 @@ mod tests {
         assert_eq!(readiness_of(&[ready, new]), ReadinessStatus::Starting);
         assert_eq!(readiness_of(&[ready, lost]), ReadinessStatus::Degraded);
         assert_eq!(readiness_of(&[draining, ready]), ReadinessStatus::Draining);
+
+        // A pool with a minimum of 0 and no worker.
+        let zero = Raw {
+            target: 0,
+            min: 0,
+            ..lost
+        };
+        assert_eq!(readiness_of(&[ready, zero]), ReadinessStatus::Ready);
+        let failed = Raw {
+            backoff: true,
+            target: 1,
+            ..zero
+        };
+        assert_eq!(readiness_of(&[ready, failed]), ReadinessStatus::Degraded);
+        let never = Raw {
+            ready_once: false,
+            ..zero
+        };
+        assert_eq!(readiness_of(&[ready, never]), ReadinessStatus::Starting);
+        assert_eq!(readiness_of(&[zero, zero]), ReadinessStatus::Ready);
+        // A minimum of 1 with no worker is not ready, as before.
+        assert_eq!(readiness_of(&[zero, lost]), ReadinessStatus::Degraded);
     }
 }

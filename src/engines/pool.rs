@@ -462,7 +462,10 @@ pub fn recycle_decision(
 /// A snapshot of the pool for readiness and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolStatus {
+    /// The workers the pool keeps now, between `min` and its size.
     pub target: u16,
+    /// The pool's minimum: at 0 it may have no worker and still be ready.
+    pub min: u16,
     /// `Ready` workers not leased.
     pub idle: usize,
     /// Leased workers.
@@ -972,6 +975,7 @@ impl Pool {
         };
         PoolStatus {
             target: u16::try_from(inner.target.load(Ordering::Acquire)).unwrap_or(u16::MAX),
+            min: inner.spec.min_size,
             idle,
             busy,
             starting: inner.starting.load(Ordering::Acquire),
