@@ -1641,7 +1641,7 @@
       "type": "timeseries",
       "id": 24,
       "title": "Worker restarts by reason",
-      "description": "Workers that left the pool, by pool and reason: jobs, rss, age, timeout, crash, cancelled, error, start_failed. No series exists until the first restart.",
+      "description": "Workers that left the pool, by pool and reason: jobs, rss, age, timeout, crash, cancelled, error, start_failed, idle. idle is a worker retired above the pool's minimum (OFFICE_MIN_WORKERS, RENDER_MIN_WORKERS), not replaced. No series exists until the first restart.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1762,21 +1762,83 @@
       ]
     },
     {
-      "type": "row",
+      "type": "timeseries",
       "id": 26,
+      "title": "Pool size: target between min and max",
+      "description": "The workers each pool keeps now (target), and its minimum and maximum, summed over the selected pods. A pool grows towards its maximum (OFFICE_WORKERS, RENDER_WORKERS) when a lease waits, and shrinks towards its minimum (OFFICE_MIN_WORKERS, RENDER_MIN_WORKERS) after WORKER_IDLE_SECONDS without a lease. At the default minimum the three lines meet.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 63
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "max",
+            "mean"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (pool, bound) (convert_pool_size{namespace=~\"$namespace\", pod=~\"$pod\"})",
+          "legendFormat": "{{pool}} {{bound}}",
+          "refId": "A",
+          "range": true,
+          "interval": "$scrape_interval"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 27,
       "title": "Supervisor and disk",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 63
+        "y": 71
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 27,
+      "id": 28,
       "title": "Supervisor RSS and peak",
       "description": "Resident memory of the convertd serve process (VmRSS and VmHWM). Linux only.",
       "datasource": {
@@ -1787,7 +1849,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1849,7 +1911,7 @@
     },
     {
       "type": "timeseries",
-      "id": 28,
+      "id": 29,
       "title": "Supervisor threads and open descriptors",
       "description": "Threads and open file descriptors of the supervisor. Linux only.",
       "datasource": {
@@ -1860,7 +1922,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1922,7 +1984,7 @@
     },
     {
       "type": "timeseries",
-      "id": 29,
+      "id": 30,
       "title": "Disk budget used versus the limit",
       "description": "Bytes reserved under TMP_DIR against TMP_MAX_BYTES. A failed reservation gives 503.",
       "datasource": {
@@ -1933,7 +1995,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1995,20 +2057,20 @@
     },
     {
       "type": "row",
-      "id": 30,
+      "id": 31,
       "title": "Quality",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 72
+        "y": 80
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 31,
+      "id": 32,
       "title": "Warnings by code",
       "description": "Manifest warnings per second, such as FONT_SUBSTITUTED or RENDER_CLAMPED.",
       "datasource": {
@@ -2019,7 +2081,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 73
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -2070,7 +2132,7 @@
     },
     {
       "type": "timeseries",
-      "id": 32,
+      "id": 33,
       "title": "Warnings since the process started",
       "description": "The counter itself, per pod. A code's series starts at its first warning with the value 1, so a rate does not show an isolated warning; this panel does.",
       "datasource": {
@@ -2081,7 +2143,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 73
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -2132,7 +2194,7 @@
     },
     {
       "type": "timeseries",
-      "id": 33,
+      "id": 34,
       "title": "Skipped checks by check and reason",
       "description": "Verification checks that did not run. blank_page counts pages.",
       "datasource": {
@@ -2143,7 +2205,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 73
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -2194,7 +2256,7 @@
     },
     {
       "type": "timeseries",
-      "id": 34,
+      "id": 35,
       "title": "Pages rendered by format",
       "description": "Image pages rendered per second.",
       "datasource": {
@@ -2205,7 +2267,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 73
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -2256,20 +2318,20 @@
     },
     {
       "type": "row",
-      "id": 35,
+      "id": 36,
       "title": "CPU per job",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 81
+        "y": 89
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 36,
+      "id": 37,
       "title": "Cores per pool",
       "description": "CPU seconds per second of the finished worker calls: the cores each pool used. A call adds all of its CPU time when its reply arrives, so a call longer than the rate window shows as idle while it runs and above its real cores when it ends. A call that times out, crashes or passes its kill RSS sends no reply and records nothing. The second series rates over the cpu_window variable (5m by default, at least four scrape intervals), which smooths long calls. It averages that rate over each graph step, so a step longer than cpu_window skips no call.",
       "datasource": {
@@ -2280,7 +2342,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 82
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {
@@ -2342,7 +2404,7 @@
     },
     {
       "type": "timeseries",
-      "id": 37,
+      "id": 38,
       "title": "CPU per call, p50 and p99",
       "description": "CPU time (user plus system) of one worker call, per pool and operation. A conversion makes one or more calls (convert, inspect, render). Each call counts once, in the window where its reply arrives. The highest bucket bound is 60 s, so a quantile above it shows as 60 s.",
       "datasource": {
@@ -2353,7 +2415,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 82
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {
@@ -2415,7 +2477,7 @@
     },
     {
       "type": "timeseries",
-      "id": 38,
+      "id": 39,
       "title": "Mean CPU per call",
       "description": "The rate of the CPU time over the rate of the calls, per pool and operation: the mean CPU seconds of one call in the window.",
       "datasource": {
@@ -2426,7 +2488,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 82
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {
@@ -2477,7 +2539,7 @@
     },
     {
       "type": "timeseries",
-      "id": 39,
+      "id": 40,
       "title": "CPU seconds since the process started",
       "description": "The counter itself, per pod, pool and operation. A series starts at the first reply of its pool and operation, so a rate does not show an isolated first call; this panel does.",
       "datasource": {
@@ -2488,7 +2550,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 82
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {

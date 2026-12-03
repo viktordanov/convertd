@@ -205,7 +205,8 @@ ts("Busy workers per pool and pod (max over the trailing rate window)",
    "Each point is the highest busy count of a pod over its scraped samples in the trailing $__rate_interval, so one high sample shows in several points.",
    [(f'max by (namespace, pod, pool) (max_over_time(convert_workers{{{S}, state="busy"}}[{RI}]))', "{{pool}} {{namespace}}/{{pod}}")], "short", 0, 8)
 ts("Worker restarts by reason",
-   "Workers that left the pool, by pool and reason: jobs, rss, age, timeout, crash, cancelled, error, start_failed. "
+   "Workers that left the pool, by pool and reason: jobs, rss, age, timeout, crash, cancelled, error, start_failed, idle. "
+   "idle is a worker retired above the pool's minimum (OFFICE_MIN_WORKERS, RENDER_MIN_WORKERS), not replaced. "
    "No series exists until the first restart.",
    [(f'sum by (pool, reason) (increase(convert_worker_restarts_total{{{S}}}[{RI}]))', "{{pool}} {{reason}}")],
    "short", 8, 8, bars=True)
@@ -213,6 +214,12 @@ ts("Worker restarts since the process started",
    "The counter itself. Its series starts at the first restart with the value 1, so increase() shows no isolated first restart; this panel does.",
    [(f'sum by (namespace, pod, pool, reason) (convert_worker_restarts_total{{{S}}})', "{{pool}} {{reason}} {{namespace}}/{{pod}}")],
    "short", 16, 8)
+y[0] += 8
+ts("Pool size: target between min and max",
+   "The workers each pool keeps now (target), and its minimum and maximum, summed over the selected pods. "
+   "A pool grows towards its maximum (OFFICE_WORKERS, RENDER_WORKERS) when a lease waits, and shrinks towards its minimum "
+   "(OFFICE_MIN_WORKERS, RENDER_MIN_WORKERS) after WORKER_IDLE_SECONDS without a lease. At the default minimum the three lines meet.",
+   [(f'sum by (pool, bound) (convert_pool_size{{{S}}})', "{{pool}} {{bound}}")], "short", 0, 24)
 y[0] += 8
 
 # ---- Supervisor and disk
