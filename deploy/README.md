@@ -68,15 +68,17 @@ The rule counts private memory: the kill and recycle limits read a worker's `Rss
 
 ### Idle scale-down
 
-By default each pool keeps all of its workers. If you set `OFFICE_MIN_WORKERS` or `RENDER_MIN_WORKERS` below the pool's maximum, the pool shrinks towards that minimum when it is idle. A worker that gets no request for `WORKER_IDLE_SECONDS` (default 300) leaves, one worker at a time. A request that must wait for a worker makes the pool start one, up to the maximum. The base sets neither variable, so it keeps 2 + 2 workers.
+By default each pool keeps all of its workers. If you set `OFFICE_MIN_WORKERS` or `RENDER_MIN_WORKERS` below the pool's maximum, the pool shrinks toward that minimum when it is idle. A worker that gets no request for `WORKER_IDLE_SECONDS` (default 300) leaves, one worker at a time. A request that must wait for a worker makes the pool start one, up to the maximum. The base sets neither variable, so it keeps 2 + 2 workers. The published images up to `0.3.0` do not read these variables.
 
 - **Memory rule**: the rule above stays at the maximum, with `OFFICE_WORKERS` and `RENDER_WORKERS`. A pool that scales never holds more workers than a fixed pool of its maximum.
 - **Minimum of 0**: the pool can retire its last worker. The pod stays ready at zero, because the next request starts a worker. That request waits for the start and the warm-up, and `Server-Timing` shows the time as `spawn`.
-- **Start-up**: each pool still starts one worker at boot, also at a minimum of 0, to prove that its engine runs. The startup probe waits for it.
+- **Start-up**: each pool starts its minimum at boot, but at least one worker, so a minimum of 0 also proves that the engine runs. The startup probe waits for the first worker of each pool.
 - **Render pool**: a render job splits its pages only over the render workers that are up. At a render minimum of 0 or 1, a render after an idle period runs on one worker. Render workers are small, so a render minimum near the maximum costs little memory.
 - **Queue**: only a request that waits makes a pool grow. Thus convertd refuses `QUEUE_CAPACITY=0` when `OFFICE_MIN_WORKERS` is below `OFFICE_WORKERS`.
 
-The freed memory goes back to the node, but the scheduler does not see it. The base sets `requests.memory` equal to `limits.memory`, and the scheduler reserves the full request whether the workers run or not. So with the base, a shrunk pool frees memory only for Burstable pods on the same node. To give scheduling capacity back, lower `requests.memory` towards the memory of the minimum workers. That makes the pod Burstable, and under node memory pressure the kubelet evicts a Burstable pod above its request before a Guaranteed one. Pick the request per cluster. This is not verified on a live cluster.
+The freed memory goes back to the node, but the scheduler does not see it. The base sets `requests.memory` equal to `limits.memory`, and the scheduler reserves the full request whether the workers run or not. So with the base, a shrunk pool frees memory only for Burstable pods on the same node.
+
+To give scheduling capacity back, lower `requests.memory` toward the memory of the minimum workers. That makes the pod Burstable, and under node memory pressure the kubelet evicts a Burstable pod above its request before a Guaranteed one. Pick the request per cluster. This is not verified on a live cluster.
 
 ### Sizing for 2 CPUs and 4 GiB
 
@@ -151,7 +153,7 @@ The supervisor holds `API_KEY` in its environment. It marks itself not dumpable 
 
 convertd serves Prometheus metrics on `GET /metrics` on the `http` port, without the API key. `deploy/observability/` holds two examples that read them:
 
-- **`grafana-dashboard.json`**: a Grafana dashboard, made by `tools/observability/gen_dashboard.py`. It shows the `/v1/convert` requests by status and error code, and p50 and p99 per stage. It also shows the queue, workers, restarts and CPU cores of each pool, the CPU time per call, supervisor memory, the disk budget and the warnings.
+- **`grafana-dashboard.json`**: a Grafana dashboard, made by `tools/observability/gen_dashboard.py`. It shows the `/v1/convert` requests by status and error code, and p50 and p99 per stage. It also shows the queue, size, workers, restarts and CPU cores of each pool, the CPU time per call, supervisor memory, the disk budget and the warnings.
 - **`prometheusrule.yaml`**: a `PrometheusRule` for the Prometheus Operator with four alerts. They fire on 429, on 422 `LIMIT_EXCEEDED`, on a queue at its capacity and on a disk budget that is 90 % reserved. A comment above each alert gives the reason for its threshold.
 
 The scrape configuration belongs to the deployment, not to this repository. With the Prometheus Operator, a `ServiceMonitor` like this one selects the Service of the base:
@@ -192,9 +194,9 @@ If Prometheus runs in another namespace, its `serviceMonitorNamespaceSelector` a
 
 ### Dashboard
 
-![The whole convertd dashboard: requests, latency per stage, pools, supervisor and disk, quality, and CPU per job](observability/dashboard.png)
+![The convertd dashboard: requests, latency per stage, pools, supervisor and disk, quality, and CPU per job](observability/dashboard.png)
 
-The image shows the whole dashboard during 11 minutes of conversions of the test corpus, two at a time, against the `0.2.0` image with 1 office worker and 2 render workers. Prometheus scraped every 5 s and added the `namespace` and `pod` labels that the dashboard filters on. The corpus includes files that fail on purpose: encrypted files, files that LibreOffice cannot load, a file over a limit and an image upload. Each failed office conversion replaces the office worker, which the "Worker restarts" panels show.
+The image shows the dashboard during 11 minutes of conversions of the test corpus, two at a time, against the `0.2.0` image with 1 office worker and 2 render workers. Prometheus scraped every 5 s and added the `namespace` and `pod` labels that the dashboard filters on. The corpus includes files that fail on purpose: encrypted files, files that LibreOffice cannot load, a file over a limit and an image upload. Each failed office conversion replaces the office worker, which the "Worker restarts" panels show. The image does not show the "Pool size" panel, because the `0.2.0` image has no `convert_pool_size` gauge.
 
 To change the dashboard, edit `tools/observability/gen_dashboard.py`, not the JSON. Then run `python3 -I tools/observability/gen_dashboard.py deploy/observability/grafana-dashboard.json` and commit both files.
 
@@ -224,7 +226,7 @@ A live cluster has not run these manifests yet, with or without gVisor. These ch
 
 - **Render:** `kubectl kustomize` (v1.33.9) renders the base and the `gvisor` overlay.
 - **Schema:** `kubeconform -strict` (v0.8.0) passed for all 7 resources of the base on 2026-11-26.
-- **Observability examples:** on 2026-11-26, by hand, the dashboard JSON and the rules YAML parsed, and all 50 queries parsed with the PromQL parser of Prometheus v0.54.1. The 6 CPU queries did not run through that parser. On 2026-11-27 Grafana 13.3.2 loaded the dashboard from a file, and every panel showed data from Prometheus 3.16.0, which scraped the `0.2.0` image ([the image above](#dashboard)). No `promtool` check or Prometheus Operator load has run. Two Grafana behaviors are not checked live: a query Min step replaces the scrape interval of the data source in `$__rate_interval`, and Min step accepts the `$scrape_interval` variable.
+- **Observability examples:** on 2026-11-26, by hand, the dashboard JSON and the rules YAML parsed, and all 50 queries parsed with the PromQL parser of Prometheus v0.54.1. The 6 CPU queries and the pool size query did not run through that parser. On 2026-11-27 Grafana 13.3.2 loaded the dashboard from a file, and every panel then in the dashboard showed data from Prometheus 3.16.0, which scraped the `0.2.0` image ([the image above](#dashboard)). No Grafana check has shown data in the "Pool size" panel. No `promtool` check or Prometheus Operator load has run. Two Grafana behaviors are not checked live: a query Min step replaces the scrape interval of the data source in `$__rate_interval`, and Min step accepts the `$scrape_interval` variable.
 - **Not done:** a live deployment and a gVisor run. Also not checked are the native `preStop` sleep on a given Kubernetes version and egress denial by the CNI of the cluster. Time to ready and worker memory under gVisor are not measured.
 
 A passing render and schema check proves that the files are valid Kubernetes objects. It does not prove that the probes, limits or network policy behave as intended on a real cluster.

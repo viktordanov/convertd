@@ -216,7 +216,7 @@ The numbers that follow come from macOS on arm64 with the fake engine, measured 
 | Peak heap per upload, 1 MiB / 16 MiB / 100 MiB | 3.06 to 3.15 MB at every size |
 | Allocations per 15 KB `output=pdf` request | 360 |
 
-The peak does not depend on the size of the upload. multer hands out slices of its own buffer, about 496 KiB each. A queued slice kept that whole buffer alive. So the peak depended on how many slices waited at that moment, and on hyper's read sizes: 3.6 to 4.1 MB on macOS, and on Linux 638 540 bytes more at 100 MiB than at 16 MiB. The handler now copies the file part into pieces of at most 128 KiB, and drops multer's slice before multer reads again. The copy costs about 3 to 6 ms per 100 MiB in a release build.
+The peak does not depend on the size of the upload. The handler copies the file part into pieces of at most 128 KiB, and drops multer's slice before multer reads again. multer hands out slices of its own buffer, about 496 KiB each, and a queued slice keeps that whole buffer alive. Without the copy, the peak depended on how many slices waited and on hyper's read sizes. It was 3.6 to 4.1 MB on macOS, and on Linux 638 540 bytes more at 100 MiB than at 16 MiB. The copy costs about 3 to 6 ms per 100 MiB in a release build.
 
 On 2026-11-26, the same example ran against the arm64 `runtime` image with the real engines. The container had 4 of the host's 14 CPUs and 2 office and 2 render workers. It measured 6 000 warm requests per case, one at a time. The Mac ran on battery, at a load average of about 4.1 from other apps. [bench/results/2026-11-26.md](../bench/results/2026-11-26.md) has every stage and the conditions.
 
