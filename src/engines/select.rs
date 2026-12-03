@@ -34,9 +34,9 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// `WORKER_IDLE_SECONDS` in a pool whose minimum is below its maximum.
 pub const AGE_CHECK: Duration = Duration::from_secs(30);
 
-/// The idle check of a pool: [`AGE_CHECK`], or more often in a pool that
-/// shrinks, so a worker retires at most half its idle time late. Never
-/// below 1 s.
+/// The idle check of a pool: [`AGE_CHECK`], or in a pool that shrinks
+/// every half idle time, at most [`AGE_CHECK`] and at least 1 s. A worker
+/// retires at most one check after its idle time.
 pub fn age_check(min: usize, max: usize, idle: Duration) -> Duration {
     if min < max {
         AGE_CHECK.min(idle / 2).max(Duration::from_secs(1))

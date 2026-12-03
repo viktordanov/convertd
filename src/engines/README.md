@@ -160,7 +160,7 @@ A pool at zero with no failed start is ready, because a lease waits for a start 
 
 A render job grows the render pool through its first lease. The extra chunk workers of a render come from `try_lease` and never make the pool grow. So a render pool below its maximum splits a job only over the workers that are up. After an idle period at a minimum of 0, one worker renders the whole job.
 
-The tick runs every `age_check`. That is 30 s, or half of `WORKER_IDLE_SECONDS` (at least 1 s) in a pool that scales. A worker thus retires between `WORKER_IDLE_SECONDS` and 1.5 × that time after its last lease, one worker per tick. The tests in `tests/pool.rs` prove the grow, the retirement and their races with the fake worker.
+The tick runs every `age_check`. In a pool that scales, that is half of `WORKER_IDLE_SECONDS`, at most 30 s and at least 1 s. In other pools it is 30 s. A worker thus retires at most one tick after its idle time, one worker per tick. The tests in `tests/pool.rs` prove the grow, the retirement and their races with the fake worker.
 <!-- /memoria:section -->
 
 <!-- memoria:section id="slot" files="slot.rs" -->
