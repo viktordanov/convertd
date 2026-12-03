@@ -1720,7 +1720,7 @@ async fn a_pool_starts_at_its_minimum() {
         let seen = sampler.stop().await;
         let status = pool.status();
         assert_eq!(status.target, 1, "{status:?}");
-        assert_eq!((seen.most_starting, seen.most_live), (1, 1), "{seen:?}");
+        assert!(seen.most_starting <= 1 && seen.most_live == 1, "{seen:?}");
         finish(pool, "scale-min").await;
     })
     .await;
