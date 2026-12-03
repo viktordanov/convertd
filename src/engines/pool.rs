@@ -173,6 +173,106 @@ impl Drop for QueueLeaveHook {
     }
 }
 
+/// Where the manager is in an idle retirement, for a test hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireStage {
+    /// The idle worker to retire is chosen and the idle lock is released;
+    /// it is not yet taken out of the idle list.
+    BeforeTake,
+}
+
+/// Test hooks for one pool name each, removed when their guard drops.
+#[cfg(feature = "test-hooks")]
+pub struct Hooks<F: ?Sized + 'static>(Mutex<Vec<(&'static str, u64, Arc<F>)>>);
+
+#[cfg(feature = "test-hooks")]
+impl<F: ?Sized + 'static> Hooks<F> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn set(&'static self, pool: &'static str, hook: Arc<F>) -> HookGuard<F> {
+        let id = PLACE_READY_HOOK_IDS.fetch_add(1, Ordering::Relaxed);
+        let mut hooks = lock(&self.0);
+        hooks.retain(|(name, _, _)| *name != pool);
+        hooks.push((pool, id, hook));
+        HookGuard {
+            hooks: self,
+            pool,
+            id,
+        }
+    }
+
+    fn get(&self, pool: &str) -> Option<Arc<F>> {
+        lock(&self.0)
+            .iter()
+            .find(|(name, _, _)| *name == pool)
+            .map(|(_, _, hook)| Arc::clone(hook))
+    }
+}
+
+/// Removes its own hook when dropped, not a later one.
+#[cfg(feature = "test-hooks")]
+#[must_use = "the hook is removed when the guard is dropped"]
+pub struct HookGuard<F: ?Sized + 'static> {
+    hooks: &'static Hooks<F>,
+    pool: &'static str,
+    id: u64,
+}
+
+#[cfg(feature = "test-hooks")]
+impl<F: ?Sized + 'static> Drop for HookGuard<F> {
+    fn drop(&mut self) {
+        lock(&self.hooks.0).retain(|(name, id, _)| !(*name == self.pool && *id == self.id));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+type RetireHook = dyn Fn(RetireStage) + Send + Sync;
+#[cfg(feature = "test-hooks")]
+static RETIRE_HOOKS: Hooks<RetireHook> = Hooks::new();
+
+/// Registers `hook` for the pool named `pool` (test hooks only). The
+/// manager calls it during each idle retirement, at each [`RetireStage`],
+/// without the idle lock held.
+#[cfg(feature = "test-hooks")]
+pub fn set_idle_retire_hook(
+    pool: &'static str,
+    hook: impl Fn(RetireStage) + Send + Sync + 'static,
+) -> HookGuard<RetireHook> {
+    RETIRE_HOOKS.set(pool, Arc::new(hook))
+}
+
+fn retire_hook(_pool: &str, _stage: RetireStage) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = RETIRE_HOOKS.get(_pool) {
+        hook(_stage);
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+type StartHook = dyn Fn() -> bool + Send + Sync;
+#[cfg(feature = "test-hooks")]
+static START_HOOKS: Hooks<StartHook> = Hooks::new();
+
+/// Registers `hook` for the pool named `pool` (test hooks only). Each
+/// worker start calls it before the spawn, and fails when it returns true.
+#[cfg(feature = "test-hooks")]
+pub fn set_start_refusal_hook(
+    pool: &'static str,
+    hook: impl Fn() -> bool + Send + Sync + 'static,
+) -> HookGuard<StartHook> {
+    START_HOOKS.set(pool, Arc::new(hook))
+}
+
+fn start_refused(_pool: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = START_HOOKS.get(_pool) {
+        return hook();
+    }
+    false
+}
+
 fn queue_leave_hook(_pool: &str) {
     #[cfg(feature = "test-hooks")]
     {
@@ -300,6 +400,8 @@ pub enum Reason {
     StartFailed,
     /// Killed during a call above `kill_rss` (counted as `rss`).
     RssKill,
+    /// Idle too long above the pool's minimum: retired, not replaced.
+    Idle,
     /// Not a restart: the pool is shutting down.
     Shutdown,
 }
@@ -315,6 +417,7 @@ impl Reason {
             Reason::Cancelled => "cancelled",
             Reason::Error => "error",
             Reason::StartFailed => "start_failed",
+            Reason::Idle => "idle",
             Reason::Shutdown => "shutdown",
         }
     }
@@ -469,6 +572,8 @@ struct Worker {
     child: ChildHandle,
     conn: Conn,
     ready_at: Instant,
+    /// Since when it waits in the idle list: its `Ready`, then each return.
+    idle_since: Instant,
     spawn: Duration,
     bind: Duration,
     jobs: u32,
@@ -517,6 +622,18 @@ impl Drop for Worker {
                     "worker killed"
                 );
             }
+            Reason::Idle => {
+                tracing::info!(
+                    pool = self.pool,
+                    worker_id = %self.id(),
+                    generation = self.generation,
+                    reason = self.reason.as_str(),
+                    idle_ms = u64::try_from(self.idle_since.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    jobs = self.jobs,
+                    rss_bytes = self.rss,
+                    "worker retired"
+                );
+            }
             Reason::Crash | Reason::StartFailed | Reason::Shutdown => {}
         }
         let _ = self.events.send(Event::Vacated {
@@ -561,7 +678,8 @@ impl Idle {
     /// True when the caller must add its permit.
     fn release_one(&mut self) -> bool {
         match self.waiting.pop() {
-            Some(worker) => {
+            Some(mut worker) => {
+                worker.idle_since = Instant::now();
                 self.workers.push(worker);
                 true
             }
@@ -1025,7 +1143,8 @@ impl PoolInner {
 
     /// Returns a leased worker to the idle list, unless it was retired
     /// while it was out.
-    fn give_back(&self, worker: Worker) {
+    fn give_back(&self, mut worker: Worker) {
+        worker.idle_since = Instant::now();
         let mut release = false;
         let retire = {
             let mut idle = lock(&self.idle);
@@ -1377,6 +1496,9 @@ impl Manager {
                     None => break,
                 },
                 _ = age_tick.tick() => {
+                    // Retire first: a worker due for both goes, which is
+                    // cheaper than replacing it.
+                    self.retire_idle();
                     self.check_age();
                     None
                 }
@@ -1718,6 +1840,66 @@ impl Manager {
         self.reconcile();
     }
 
+    /// Retires one idle worker above the minimum that has been idle for
+    /// `idle_timeout`, while the pool is quiet. The target drops before the
+    /// worker's `Vacated` is handled, so `reconcile` does not start a worker
+    /// for the hole.
+    fn retire_idle(&mut self) {
+        if !self.spec.scales() || self.target <= usize::from(self.spec.min_size) {
+            return;
+        }
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let Some((slot, generation)) = self.idle_victim(&pool) else {
+            return;
+        };
+        retire_hook(self.spec.name, RetireStage::BeforeTake);
+        let idle_timeout = self.spec.idle_timeout;
+        // A lease may have taken it and returned it since: check its idle
+        // time again under the lock.
+        let Some(mut worker) = pool.take_idle(|w| {
+            w.slot == slot && w.generation == generation && w.idle_since.elapsed() >= idle_timeout
+        }) else {
+            return;
+        };
+        self.set_target(&pool, self.target - 1);
+        worker.reason = Reason::Idle;
+        drop(worker);
+    }
+
+    /// The idle worker to retire, oldest first, when the pool is quiet: no
+    /// lease waits, nothing starts, is replaced or is exiting, no replacement
+    /// waits beside an incumbent, no back-off and no drain, and every member
+    /// is idle or leased (a discarded worker whose `Vacated` is still queued
+    /// is not). A retirement thus never meets a replacement or a start.
+    fn idle_victim(&mut self, pool: &PoolInner) -> Option<(u16, u32)> {
+        self.exiting.retain(|child| !child.has_exited());
+        let calm = self.backoff_until.is_none()
+            && self.exiting.is_empty()
+            && !pool.draining.load(Ordering::Acquire)
+            && pool.waiting.load(Ordering::Acquire) == 0
+            && self
+                .members
+                .values()
+                .all(|m| m.state == MemberState::Live && m.fate.state() == FATE_NORMAL);
+        if !calm {
+            return None;
+        }
+        let idle = lock(&pool.idle);
+        if !idle.waiting.is_empty() || idle.workers.len() + idle.leased.len() != self.members.len()
+        {
+            return None;
+        }
+        idle.workers
+            .iter()
+            .filter(|w| {
+                w.idle_since.elapsed() >= self.spec.idle_timeout && w.fate.state() == FATE_NORMAL
+            })
+            .min_by_key(|w| w.ready_at)
+            .map(|w| (w.slot, w.generation))
+    }
+
     fn check_age(&mut self) {
         let Some(pool) = self.pool.upgrade() else {
             return;
@@ -1800,6 +1982,12 @@ impl Start {
                 None,
             ));
         }
+        if start_refused(spec.name) {
+            return Err((
+                "failed to start the worker: a test hook refused the start".into(),
+                None,
+            ));
+        }
 
         let cmd = spec
             .env
@@ -1873,13 +2061,15 @@ impl Start {
                 ready.protocol
             )));
         }
+        let ready_at = Instant::now();
         Ok(Worker {
             pool: spec.name,
             slot: self.slot,
             generation: self.generation,
             child,
             conn,
-            ready_at: Instant::now(),
+            ready_at,
+            idle_since: ready_at,
             spawn: spawned_at.elapsed(),
             bind: Duration::from_micros(ready.bind_us),
             jobs: 0,
