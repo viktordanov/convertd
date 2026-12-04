@@ -68,7 +68,7 @@ The rule counts private memory: the kill and recycle limits read a worker's `Rss
 
 ### Idle scale-down
 
-By default each pool keeps all of its workers. If you set `OFFICE_MIN_WORKERS` or `RENDER_MIN_WORKERS` below the pool's maximum, the pool shrinks toward that minimum when it is idle. A worker that gets no request for `WORKER_IDLE_SECONDS` (default 300) leaves, one worker at a time. A request that must wait for a worker makes the pool start one, up to the maximum. The base sets neither variable, so it keeps 2 + 2 workers. The published images up to `0.3.0` do not read these variables.
+By default each pool keeps all of its workers. If you set `OFFICE_MIN_WORKERS` or `RENDER_MIN_WORKERS` below the pool's maximum, the pool shrinks toward that minimum when it is idle. A worker that gets no request for `WORKER_IDLE_SECONDS` (default 300) leaves, one worker at a time. A request that must wait for a worker makes the pool start one, up to the maximum. The base sets neither variable, so it keeps 2 + 2 workers. Images before `0.4.0` do not read these variables.
 
 - **Memory rule**: the rule above stays at the maximum, with `OFFICE_WORKERS` and `RENDER_WORKERS`. A pool that scales never holds more workers than a fixed pool of its maximum.
 - **Minimum of 0**: the pool can retire its last worker. The pod stays ready at zero, because the next request starts a worker. That request waits for the start and the warm-up, and `Server-Timing` shows the time as `spawn`.
@@ -108,7 +108,7 @@ The watchdog samples each worker's RSS every 200 ms, so a fast burst of memory c
 The base names its image `convertd`. Your own overlay, outside this repository, sets the real image. Deploy into a namespace that you choose:
 
 1. Create the key once: `kubectl create secret generic convertd-api-key --from-literal=API_KEY='<key>'`.
-2. Write an overlay with `resources: [<path>/deploy/k8s/base]` and `images: [{name: convertd, newName: ghcr.io/viktordanov/convertd, newTag: <x.y.z>}]`. The published tags have no `v`, such as `0.3.0`, `0.3` and `latest`. For an image of your own, use your registry and tag.
+2. Write an overlay with `resources: [<path>/deploy/k8s/base]` and `images: [{name: convertd, newName: ghcr.io/viktordanov/convertd, newTag: <x.y.z>}]`. The published tags have no `v`, such as `0.4.0`, `0.4` and `latest`. For an image of your own, use your registry and tag.
 3. Make sure that the overlay renders: `kubectl kustomize <overlay>`.
 4. Apply it: `kubectl apply -k <overlay>`.
 5. Wait for the pod: `kubectl rollout status deployment/convertd`.

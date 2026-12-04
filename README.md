@@ -8,7 +8,7 @@
 
 convertd is an HTTP service that converts office documents and PDFs into a PDF and per-page images.
 
-**Status: the service converts office documents and PDFs. Version 0.3.0 is published as the container image `ghcr.io/viktordanov/convertd`, for linux/amd64 and linux/arm64.** `convertd serve` runs LibreOffice and PDFium in pools of worker processes. The quick start runs this image, and a build from source with a fake engine. The API is version `1.0.0`.
+**Status: the service converts office documents and PDFs. Version 0.4.0 is published as the container image `ghcr.io/viktordanov/convertd`, for linux/amd64 and linux/arm64.** `convertd serve` runs LibreOffice and PDFium in pools of worker processes. The quick start runs this image, and a build from source with a fake engine. The API is version `1.0.0`.
 
 ## Contents
 
@@ -53,7 +53,7 @@ The image is on GHCR for linux/amd64 and linux/arm64. These commands ran on an A
 1. Pull the image:
 
    ```bash
-   docker pull ghcr.io/viktordanov/convertd:0.3.0
+   docker pull ghcr.io/viktordanov/convertd:0.4.0
    ```
 
    To build it yourself instead, run `docker buildx build -f docker/Dockerfile --target runtime --build-arg CARGO_JOBS=4 --load -t convertd:local .` from the repository root, and use `convertd:local` in the next step. [docker/README.md](docker/README.md) gives the other targets and the build arguments.
@@ -62,7 +62,7 @@ The image is on GHCR for linux/amd64 and linux/arm64. These commands ran on an A
 
    ```bash
    docker run -d --name convertd --read-only --tmpfs /tmp:size=2g --cap-drop ALL --security-opt no-new-privileges \
-     -e API_KEY=dev-key -e OFFICE_WORKERS=1 -e RENDER_WORKERS=2 -p 127.0.0.1:8080:8080 ghcr.io/viktordanov/convertd:0.3.0
+     -e API_KEY=dev-key -e OFFICE_WORKERS=1 -e RENDER_WORKERS=2 -p 127.0.0.1:8080:8080 ghcr.io/viktordanov/convertd:0.4.0
    ```
 
    This container is on Docker's default network, so it can open outbound connections. The service needs none. For anything beyond a local test, block its egress, as [deploy/README.md](deploy/README.md#worker-isolation) explains.
@@ -156,10 +156,10 @@ Every `/v1` route needs the API key as a bearer token. The probes (`/healthz`, `
 
 The image runs on any container platform with a read-only root, a writable `/tmp`, the probes on `/readyz` and `/healthz`, and a termination grace longer than `SHUTDOWN_GRACE_SECONDS`. The service opens no outbound connections, so block its egress. [deploy/README.md](deploy/README.md) gives the reasons for each setting.
 
-- **Kubernetes:** `deploy/k8s/base` is a kustomize base with a Deployment, a Service and a NetworkPolicy that blocks egress. `deploy/k8s/overlays/gvisor` runs the pods under gVisor. Point an overlay of your own at `ghcr.io/viktordanov/convertd:0.3.0`.
+- **Kubernetes:** `deploy/k8s/base` is a kustomize base with a Deployment, a Service and a NetworkPolicy that blocks egress. `deploy/k8s/overlays/gvisor` runs the pods under gVisor. Point an overlay of your own at `ghcr.io/viktordanov/convertd:0.4.0`.
 - **Docker or another platform:** start from the quick start's `docker run` line, and block the container's egress.
 - **Sizing:** LibreOffice needs the memory. An office worker used 462 MiB at p50 and 1546 MiB at p99 on a set of about 300 office documents and PDFs. The [memory budget](deploy/README.md#memory-budget) gives the rule for the per-pool limits, and the values for 2 CPUs and 4 GiB.
-- **Idle workers:** if you set `OFFICE_MIN_WORKERS` or `RENDER_MIN_WORKERS` below the pool's maximum, an idle pool retires workers down to that minimum after `WORKER_IDLE_SECONDS` (default 300). The published images up to `0.3.0` do not read these variables. [Idle scale-down](deploy/README.md#idle-scale-down) gives the trade-offs.
+- **Idle workers:** if you set `OFFICE_MIN_WORKERS` or `RENDER_MIN_WORKERS` below the pool's maximum, an idle pool retires workers down to that minimum after `WORKER_IDLE_SECONDS` (default 300). Images before `0.4.0` do not read these variables. [Idle scale-down](deploy/README.md#idle-scale-down) gives the trade-offs.
 
 ## Observability
 
